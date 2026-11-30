@@ -6,6 +6,7 @@
 - a failing rename of uploaded/copied files is undone: already renamed new files are removed and overwritten files are restored (also when S3 reported an error for a copy that was executed anyway)
 - writes and deletes of the same S3 files by concurrent requests are serialized (PostgreSQL advisory locks), so a rollback never deletes or overwrites the files of another request, and the unique filename check can not be bypassed by concurrent requests
 - requires sri4node >= v2.3.50 and sri4node-security-api >= v2.3.13 (see README)
+- S3 changes are undone when the database transaction is rolled back after the handler (dryRun, client abort, failing commit, failing batch): add `attachments.plugin` to `sriConfig.plugins` (see README), requires PostgreSQL >= 13
 - a client abort during a download results in a 499 (debug logging only) instead of a 500 error, S3 read errors during a download are still reported as 500
 - removed unused @aws-sdk/s3-presigned-post dependency
 - removed obsolete and unused customRouteForPreSignedUpload function

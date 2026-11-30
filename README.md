@@ -23,8 +23,12 @@ const attachments = sri4nodeAttachments.configure({
   checkFileExistence: true // optional, checks if the file already exists in s3
 });
 //
-// Then pass the attachments plugin with your resource
+// Then pass the attachments plugin with your resource, and add its sri4node plugin
+// (it undoes the S3 changes when the database transaction is rolled back, see below)
 //
+plugins: [
+  attachments.plugin,
+],
 resources: [
   require('./resources/activities.js')(attachments),
 ]
@@ -389,7 +393,9 @@ async function addAttachments(tx, sriReq, elements) {
 - the `routePostfix` for the download and delete are regexed to only fire on filenames. You are free to add extra routes like `/:key/attachments/:attachmentkey` if you want to handle showing a json file on that route for an attachment.
 - you can throw errors in your afterUpload function. This will rollback all filechanges in the batch.
 - uploads, copies and deletes of the same S3 files are serialized with PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock`), held until the transaction of the request ends. This way the rollback of a failing request can never delete or overwrite the files of a concurrent request, a file deleted by a concurrent request is never restored, and two concurrent requests can not both create a file with the same name (but another key), also across server instances (they share the database). A request writing a file that is being written by another request waits until that request is finished.
-- uploaded and copied files are first stored as temporary objects (`<uuid>-<filename>.tmp`), and an attachment that is overwritten is first backed up (`<uuid>-backup-<filename>.tmp`). These are removed when the request succeeds or is rolled back. Some objects can be left behind on purpose, and are always logged as an error:
+- the S3 changes of a request (promoted uploads and copies, deleted files) are made in the request handler, but the database transaction can still be rolled back after the handler: with `?dryRun=true`, when the client disconnects before the response is complete, when the commit fails, or when another request in the same batch fails. Therefore the backups of overwritten and deleted files are only removed once the transaction is committed, and the S3 changes are undone when it is rolled back. This needs `attachments.plugin` in `sriConfig.plugins`: it installs the sri4node `errorHandler` and `afterRequest` hooks that do this, and asks PostgreSQL for the outcome of the transaction (`pg_xact_status`, PostgreSQL >= 13). Without it the backups are removed right after the handler (an error is logged once), so S3 changes are not undone after such a rollback.
+  A change is only undone when the file is still as the request left it: when another request changed it in the meantime (possible when the transaction was already rolled back, its locks are then released), it is left as is and the backup is kept and logged.
+- uploaded and copied files are first stored as temporary objects (`<uuid>-<filename>.tmp`), and an attachment that is overwritten is first backed up (`<uuid>-backup-<filename>.tmp`). These are removed when the request is committed or rolled back (the backups only after the database transaction has ended, see above). Some objects can be left behind on purpose, and are always logged as an error:
   - when the copy of a file to its real name fails with an unknown outcome (e.g. a timeout), S3 may still execute that copy after the rollback. The restored attachment can then be overwritten, so its backup is kept: the error log names both the attachment and its backup, so the original can be restored by hand. If the copy created a new attachment, that file is removed in the rollback, but S3 may create it again later without a database record (the log names it). Such a leftover file makes a later upload with the same filename and another key fail with `file.already.exists`, so remove it.
   - when a restore or a cleanup fails, the objects that could not be restored or deleted are logged and kept.
 

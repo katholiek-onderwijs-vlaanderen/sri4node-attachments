@@ -6,6 +6,7 @@ const fs = require("fs");
 
 const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
+const FormData = require("form-data");
 const { Readable } = require("stream");
 const { beforeEach } = require("mocha");
 
@@ -1200,7 +1201,14 @@ exports = module.exports = function (httpClient, type) {
     }
 
     async function assertNoNewTmpFiles(tmpBefore) {
-      const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+      // backups are removed in the afterRequest hook, which can run just after the client
+      // received the response: retry for a short while
+      let leftovers = [];
+      for (let attempt = 0; attempt < 20; attempt++) {
+        leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+        if (!leftovers.length) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
       assert.deepEqual(leftovers, [], `tmp files not cleaned up: ${leftovers.join(", ")}`);
     }
 
@@ -1889,6 +1897,110 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await getTestBucketObject(deniedS3Key), fs.readFileSync("test/images/orange-boy-icon.png"));
       assert.deepEqual(await listObjectsWithPrefix(resourceKey), [deniedS3Key]);
       await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    // the database transaction is rolled back after the handler promoted the files on S3
+
+    it("a dryRun upload restores the overwritten file and removes the new file on S3", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "dry.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      const res = await doPutFiles(
+        httpClient,
+        type,
+        [
+          { remotefileName: "dry.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+          { remotefileName: "dry-new.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+        ],
+        "dryRun=true"
+      );
+      assert.equal(res.status, 200);
+
+      // the rollback is undone in the afterRequest hook, after the response
+      await assertNoNewTmpFiles(tmpBefore);
+      assert.deepEqual(await getTestBucketObject(`${resourceKey}-dry.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-dry.png`]);
+    });
+
+    it("a dryRun delete restores the deleted file on S3", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "dry-delete.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}?dryRun=true` });
+      assert.equal(res.status, 204);
+
+      await assertNoNewTmpFiles(tmpBefore);
+      assert.deepEqual(await getTestBucketObject(`${resourceKey}-dry-delete.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
+    it("a client abort after the files were promoted undoes the S3 changes", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "abort.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      const files = [
+        { remotefileName: "abort.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+        { remotefileName: "abort-new.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+      ];
+      const form = new FormData();
+      form.append("body", JSON.stringify(createUploadBody(files)));
+      files.forEach((f) => form.append("data", fs.createReadStream(f.localFilename), f.remotefileName));
+
+      /** @type {undefined | (() => void)} */
+      let abortClient;
+      let promoted = false;
+      // the removal of the tmp files is the last step of the handler: the files were promoted
+      restoreS3 = interceptS3(async (command) => {
+        const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [];
+        if (command.constructor.name === "DeleteObjectsCommand" && keys.some((k) => k.endsWith("-abort.png.tmp")) && !promoted) {
+          promoted = true;
+          abortClient?.();
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      });
+
+      const logs = await captureServerLogsOrThrow(async () => {
+        await new Promise((resolve) => {
+          const req = http.request({
+            method: "POST",
+            host: "localhost",
+            port: 5000,
+            path: `${type}/attachments`,
+            headers: form.getHeaders(),
+          });
+          abortClient = () => {
+            req.destroy();
+            resolve();
+          };
+          req.on("error", () => resolve());
+          req.on("response", (r) => r.resume());
+          form.pipe(req);
+        });
+        // give the server time to finish the request and the rollback
+        await new Promise((r) => setTimeout(r, 1000));
+      });
+      assert.ok(promoted, "the files were never promoted");
+
+      restoreS3();
+      restoreS3 = undefined;
+      await assertNoNewTmpFiles(tmpBefore);
+      assert.deepEqual(await getTestBucketObject(`${resourceKey}-abort.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-abort.png`]);
+      assert.deepEqual(logs.filter((l) => l.includes("[finalize]")), [], "unexpected finalization problems");
     });
 
     it("upload + copy in one request where the last one fails leaves no tmp files", async () => {

@@ -213,7 +213,7 @@ const createUploadBody = (fileDetails) => {
  * @param {Array<TFileToUpload | TFileToCopy>} fileDetails
  * @returns {Promise<THttpResponse>} a http response
  */
-async function doPutFiles(httpClient, resourcePath, fileDetails) {
+async function doPutFiles(httpClient, resourcePath, fileDetails, query = "") {
   const body = createUploadBody(fileDetails);
   const formData = new FormData();
   formData.append('body', JSON.stringify(body));
@@ -230,7 +230,7 @@ async function doPutFiles(httpClient, resourcePath, fileDetails) {
   // -> process the response streaming to be able to catch errors (see getStreamAsBuffer function
   //    for more information).
   const response = await httpClient.post({
-    path: resourcePath + "/attachments",
+    path: resourcePath + "/attachments" + (query ? `?${query}` : ""),
     headers: formData.getHeaders(), // needed to make it a multipart request !
     body: formData,
     streaming: true, // ask for streaming response

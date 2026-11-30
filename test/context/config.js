@@ -42,6 +42,8 @@ module.exports = async function (handleMultipleUploadsTogether = false, uploadIn
       ],
       json: false,
     },
+    // finalizes the S3 changes after the database transaction has ended
+    plugins: [attachmentUtilsForS3.plugin],
     resources: [
       partiesFactory(sri4node, attachmentUtilsForS3, "/partiesS3", customStoreAttachment, customCheckDownload),
       // Is storing files locally still supported?
