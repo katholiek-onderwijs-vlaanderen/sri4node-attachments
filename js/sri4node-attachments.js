@@ -644,6 +644,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   /**
    * Checks if a file exists on S3. Unlike getFileMeta, errors other than 'not found' are thrown.
    *
+   * Without the s3:ListBucket permission S3 answers a HEAD of a missing object with 403 instead
+   * of 404, so a 403 is treated as 'not found' as well. This is safe for the objects of this
+   * plugin: a HEAD of an existing object only needs s3:GetObject, which the plugin needs anyway
+   * (downloads, copies, backups), so an existing object never gives a 403. getFileMeta (used by
+   * the existence check of the upload) already treated a 403 as 'not found'.
+   *
    * @param {string} s3filename
    * @returns {Promise<boolean>}
    */
@@ -652,7 +658,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       await headFromS3(s3filename);
       return true;
     } catch (err) {
-      if (err?.$metadata?.httpStatusCode === 404 || err?.name === "NotFound") {
+      const status = err?.$metadata?.httpStatusCode;
+      if (
+        status === 404 ||
+        status === 403 ||
+        err?.name === "NotFound" ||
+        err?.name === "Forbidden"
+      ) {
         return false;
       }
       throw err;

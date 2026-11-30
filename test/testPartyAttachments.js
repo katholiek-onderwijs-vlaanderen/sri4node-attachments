@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const { Readable } = require("stream");
 const { beforeEach } = require("mocha");
@@ -1166,6 +1166,39 @@ exports = module.exports = function (httpClient, type) {
       return resourceHref;
     }
 
+    /** A promise with its resolve function, to wait until the server reached a certain point. */
+    function signal() {
+      let resolve;
+      const promise = new Promise((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    /** Tracks whether a promise has settled (without handling its rejection). */
+    function trackSettled(promise) {
+      const state = { settled: false };
+      promise.then(
+        () => {
+          state.settled = true;
+        },
+        () => {
+          state.settled = true;
+        }
+      );
+      return state;
+    }
+
+    /** Is this the copy of a tmp file to the real file ending with suffix (a promotion)? */
+    function isPromotionOf(command, suffix) {
+      const key = String(commandKey(command));
+      return (
+        command.constructor.name === "CopyObjectCommand" &&
+        String(command.input?.CopySource ?? "").endsWith(".tmp") &&
+        key.endsWith(suffix)
+      );
+    }
+
     async function assertNoNewTmpFiles(tmpBefore) {
       const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
       assert.deepEqual(leftovers, [], `tmp files not cleaned up: ${leftovers.join(", ")}`);
@@ -1352,6 +1385,7 @@ exports = module.exports = function (httpClient, type) {
 
       // request A: overwrites shared.png, but the rename of other.png fails after a delay
       let failed = false;
+      const promoted = signal();
       restoreS3 = interceptS3(async (command) => {
         const isRename =
           command.constructor.name === "CopyObjectCommand" &&
@@ -1362,6 +1396,9 @@ exports = module.exports = function (httpClient, type) {
           await new Promise((r) => setTimeout(r, 1000));
           throw new Error("injected rename failure");
         }
+      }, (command, response) => {
+        if (isPromotionOf(command, "-shared.png")) promoted.resolve();
+        return response;
       });
       const requestA = (async () => {
         const res = await doPutFiles(httpClient, type, [
@@ -1371,10 +1408,14 @@ exports = module.exports = function (httpClient, type) {
         if (res.status >= 400) throw new Error(`status ${res.status}`);
       })();
       requestA.catch(() => {});
+      const aState = trackSettled(requestA);
 
       // request B: overwrites shared.png while A is still busy (A already promoted shared.png).
       // A separate client is needed: one client uses one connection, so B would wait for A.
-      await new Promise((r) => setTimeout(r, 400));
+      // wait (instead of a fixed delay) until A has really promoted the file, and check that A is
+      // still busy: otherwise the test would pass without testing the concurrency
+      await promoted.promise;
+      assert.ok(!aState.settled, "request A finished before the concurrent request started");
       const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
       const responseB = await doPutFiles(otherHttpClient, type, [
         { remotefileName: "shared.png", localFilename: "test/images/little-boy-white.png", attachmentKey: existingKey, resourceHref },
@@ -1399,6 +1440,7 @@ exports = module.exports = function (httpClient, type) {
 
       // request A: the rename of new.png is slow, so A is still busy when B checks existence
       let delayed = false;
+      const promoting = signal();
       restoreS3 = interceptS3(async (command) => {
         const isRename =
           command.constructor.name === "CopyObjectCommand" &&
@@ -1406,15 +1448,20 @@ exports = module.exports = function (httpClient, type) {
           !String(commandKey(command)).endsWith(".tmp");
         if (isRename && String(commandKey(command)).endsWith("-new.png") && !delayed) {
           delayed = true;
+          promoting.resolve();
           await new Promise((r) => setTimeout(r, 1000));
         }
       });
       const requestA = doPutFiles(httpClient, type, [
         { remotefileName: "new.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
       ]);
+      const aState = trackSettled(requestA);
 
       // request B: same filename, other key (separate client, otherwise B waits for A)
-      await new Promise((r) => setTimeout(r, 400));
+      // wait (instead of a fixed delay) until A is promoting (it holds the lock), and check that
+      // A is still busy: otherwise the test would pass without testing the concurrency
+      await promoting.promise;
+      assert.ok(!aState.settled, "request A finished before request B started");
       const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
       await expectRequestError(
         () =>
@@ -1510,6 +1557,7 @@ exports = module.exports = function (httpClient, type) {
 
       // request A: overwrites x.png, but the rename of other.png fails after a delay
       let failed = false;
+      const promoted = signal();
       restoreS3 = interceptS3(async (command) => {
         const isRename =
           command.constructor.name === "CopyObjectCommand" &&
@@ -1520,6 +1568,9 @@ exports = module.exports = function (httpClient, type) {
           await new Promise((r) => setTimeout(r, 1000));
           throw new Error("injected rename failure");
         }
+      }, (command, response) => {
+        if (isPromotionOf(command, "-x.png")) promoted.resolve();
+        return response;
       });
       const requestA = (async () => {
         const res = await doPutFiles(httpClient, type, [
@@ -1529,9 +1580,13 @@ exports = module.exports = function (httpClient, type) {
         if (res.status >= 400) throw new Error(`status ${res.status}`);
       })();
       requestA.catch(() => {});
+      const aState = trackSettled(requestA);
 
       // request D: deletes x.png while A is still busy (separate client, otherwise D waits for A)
-      await new Promise((r) => setTimeout(r, 400));
+      // wait (instead of a fixed delay) until A has really promoted the file, and check that A is
+      // still busy: otherwise the test would pass without testing the concurrency
+      await promoted.promise;
+      assert.ok(!aState.settled, "request A finished before the concurrent request started");
       const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
       const responseD = await otherHttpClient.delete({ path: `${resourceHref}/attachments/${existingKey}` });
       assert.equal(responseD.status, 204);
@@ -1558,6 +1613,7 @@ exports = module.exports = function (httpClient, type) {
 
       // request A: overwrites src.png, but the rename of other.png fails after a delay
       let failed = false;
+      const promoted = signal();
       restoreS3 = interceptS3(async (command) => {
         const isRename =
           command.constructor.name === "CopyObjectCommand" &&
@@ -1568,6 +1624,9 @@ exports = module.exports = function (httpClient, type) {
           await new Promise((r) => setTimeout(r, 1000));
           throw new Error("injected rename failure");
         }
+      }, (command, response) => {
+        if (isPromotionOf(command, "-src.png")) promoted.resolve();
+        return response;
       });
       const requestA = (async () => {
         const res = await doPutFiles(httpClient, type, [
@@ -1577,10 +1636,14 @@ exports = module.exports = function (httpClient, type) {
         if (res.status >= 400) throw new Error(`status ${res.status}`);
       })();
       requestA.catch(() => {});
+      const aState = trackSettled(requestA);
 
       // request C: copies src.png while A has promoted its content temporarily
       // (separate client, otherwise C waits for A)
-      await new Promise((r) => setTimeout(r, 400));
+      // wait (instead of a fixed delay) until A has really promoted the file, and check that A is
+      // still busy: otherwise the test would pass without testing the concurrency
+      await promoted.promise;
+      assert.ok(!aState.settled, "request A finished before the concurrent request started");
       const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
       const responseC = await otherHttpClient.post({
         path: `${type}/attachments/copy`,
@@ -1726,6 +1789,44 @@ exports = module.exports = function (httpClient, type) {
       restoreS3();
       restoreS3 = undefined;
       assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-${filename}`]);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("uploads, overwrites and copies work without the s3:ListBucket permission (403 for missing objects)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const targetHref = await createParty();
+      const targetKey = targetHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      const tmpBefore = new Set(await listTmpObjects());
+
+      restoreS3 = emulateMissingListBucketPermission();
+
+      // first-time upload (the target does not exist yet)
+      const first = await doPutFiles(httpClient, type, [
+        { remotefileName: "nolist.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      assert.equal(first.status, 200);
+      // overwrite (the target exists, so it is backed up)
+      const overwrite = await doPutFiles(httpClient, type, [
+        { remotefileName: "nolist.png", localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
+      ]);
+      assert.equal(overwrite.status, 200);
+      // copy to a new target
+      const copy = await httpClient.post({
+        path: `${type}/attachments/copy`,
+        body: createUploadBody([
+          { attachmentKey: uuidv4(), resourceHref: targetHref, urlToCopy: `${resourceHref}/attachments/nolist.png` },
+        ]),
+      });
+      assert.equal(copy.status, 200);
+
+      restoreS3();
+      restoreS3 = undefined;
+      const downloaded = await doGetStream(httpClient, `${targetHref}/attachments/nolist.png`);
+      await checkStreamEqual(downloaded, fs.createReadStream("test/images/avatar-black.png"));
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-nolist.png`]);
+      assert.deepEqual(await listObjectsWithPrefix(targetKey), [`${targetKey}-nolist.png`]);
       await assertNoNewTmpFiles(tmpBefore);
     });
 
