@@ -1659,6 +1659,59 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await listObjectsWithPrefix(targetHref.split("/").pop()), []);
     });
 
+    it("an upload with a filename that is too long for S3 is refused with 400 and leaves no tmp files", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const tmpBefore = new Set(await listTmpObjects());
+
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: `${"a".repeat(1000)}.png`, localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        400,
+        "filename.too.long"
+      );
+
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), []);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("overwriting an attachment with a long filename works (bounded tmp and backup names)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      // the real key (resource key + '-' + filename) fits in 1024 bytes, but a tmp or backup
+      // name that contains the full filename would not
+      const filename = `${"a".repeat(976)}.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // the S3 mock does not enforce the key length limit of S3: emulate it
+      const tooLongKeys = [];
+      restoreS3 = interceptS3(async (command) => {
+        const key = commandKey(command);
+        if (typeof key === "string" && Buffer.byteLength(key, "utf8") > 1024) {
+          tooLongKeys.push(key);
+          throw Object.assign(new Error("Your key is too long"), { name: "KeyTooLongError" });
+        }
+      });
+
+      const first = await doPutFiles(httpClient, type, [
+        { remotefileName: filename, localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      assert.equal(first.status, 200);
+      const overwrite = await doPutFiles(httpClient, type, [
+        { remotefileName: filename, localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
+      ]);
+      assert.equal(overwrite.status, 200);
+      assert.deepEqual(tooLongKeys, []);
+
+      restoreS3();
+      restoreS3 = undefined;
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-${filename}`]);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
     it("upload + copy in one request where the last one fails leaves no tmp files", async () => {
       const body = { type: "person", name: "test user", status: "active" };
       const [resourceKey, key1, key2, key3, key4] = Array.from({ length: 5 }, () => uuidv4());

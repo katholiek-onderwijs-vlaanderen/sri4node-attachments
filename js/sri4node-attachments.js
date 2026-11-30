@@ -3,6 +3,7 @@ const S3 = require("@aws-sdk/client-s3");
 const { Upload } = require("@aws-sdk/lib-storage");
 const mime = require("mime-types");
 const { randomUUID: uuidv4 } = require("crypto");
+const { Buffer } = require("buffer");
 const { pipeline } = require("stream");
 const { promisify } = require("util");
 
@@ -60,6 +61,16 @@ const pipelineAsync = promisify(pipeline);
 
 /** S3 DeleteObjects accepts at most 1000 keys per request */
 const S3_DELETE_MAX_KEYS = 1000;
+
+/** S3 object keys are at most 1024 bytes long (UTF-8) */
+const S3_MAX_KEY_BYTES = 1024;
+
+/**
+ * Number of characters of the filename kept in tmp and backup names: these names only need to be
+ * unique (the uuid) and recognizable, they may not become longer than S3_MAX_KEY_BYTES for a
+ * filename whose real S3 key does fit.
+ */
+const TMP_FILENAME_MAX_CHARS = 200;
 
 /**
  * Splits an array into chunks of at most size elements.
@@ -580,7 +591,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {string}
    */
   function getTmpFilename(filename) {
-    return `${uuidv4()}-${filename}.tmp`;
+    // keep the end of a long filename (the extension is the most recognizable part)
+    const shortFilename =
+      filename.length > TMP_FILENAME_MAX_CHARS
+        ? filename.slice(-TMP_FILENAME_MAX_CHARS)
+        : filename;
+    return `${uuidv4()}-${shortFilename}.tmp`;
   }
 
   /**
@@ -1467,6 +1483,33 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
+   * Throws a 400 when one of the S3 keys is longer than S3 allows, instead of letting the upload
+   * or copy fail on S3 with a server error. Tmp and backup names are bounded (see
+   * getTmpFilename), so only the real keys need to be checked.
+   *
+   * @param {TSriRequest} sriRequest
+   * @param {string[]} s3filenames
+   * @throws {SriError}
+   */
+  function checkS3KeyLengths(sriRequest, s3filenames) {
+    const tooLong = s3filenames.filter(
+      (f) => Buffer.byteLength(f, "utf8") > S3_MAX_KEY_BYTES
+    );
+    if (tooLong.length) {
+      throw new sriRequest.SriError({
+        status: 400,
+        errors: [
+          {
+            code: "filename.too.long",
+            type: "ERROR",
+            message: `The filename is too long: the resulting storage key may be at most ${S3_MAX_KEY_BYTES} bytes`,
+          },
+        ],
+      });
+    }
+  }
+
+  /**
    * @typedef {{
    *   target: string,
    *   tmpFileName: string,
@@ -1762,10 +1805,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           // lock the sources and destinations (in one sorted acquisition) before reading any
           // source, so the copies, the existence check and the rename are not interleaved with
           // other requests writing the same files
-          await lockS3Objects(
-            tx,
-            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray)
-          );
+          const s3FileNamesToLock =
+            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
+          checkS3KeyLengths(sriRequest, s3FileNamesToLock);
+          await lockS3Objects(tx, s3FileNamesToLock);
 
           // copy attachments in case there are fileHrefs in the multipart
           copiedAttachmentsWithFileObj = await copyAttachments(
@@ -1897,10 +1940,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           // lock the sources and destinations (in one sorted acquisition) before reading any
           // source, so the copies, the existence check and the rename are not interleaved with
           // other requests writing the same files
-          await lockS3Objects(
-            tx,
-            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray)
-          );
+          const s3FileNamesToLock =
+            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
+          checkS3KeyLengths(sriRequest, s3FileNamesToLock);
+          await lockS3Objects(tx, s3FileNamesToLock);
 
           copiedAttachmentsWithFileObj = await copyAttachments(
             tx,
