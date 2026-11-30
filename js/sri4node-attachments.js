@@ -378,16 +378,32 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     };
 
     try {
-      const head = await headFromS3(filename);
-      if (!head) {
-        debug(
-          `[downloadFromS3] headFromS3 did not return any result, the file ${filename} does not seem to exist on S3`
-        );
-        throw new Error("404 Not found");
-      }
-      const awss3 = getAWSS3Client();
+      let response;
+      try {
+        const head = await headFromS3(filename);
+        if (!head) {
+          debug(
+            `[downloadFromS3] headFromS3 did not return any result, the file ${filename} does not seem to exist on S3`
+          );
+          throw new Error("404 Not found");
+        }
+        const awss3 = getAWSS3Client();
 
-      const response = await awss3.send(new S3.GetObjectCommand(params));
+        response = await awss3.send(new S3.GetObjectCommand(params));
+      } catch (err) {
+        // the client disconnected while HeadObject or GetObject was pending: nobody receives the
+        // outcome, so a failure of these calls is not a server error (failures while streaming
+        // are classified by the pipeline handling below)
+        if (outstream.destroyed || outstream.closed) {
+          debug(
+            `[downloadFromS3] client disconnected while the S3 request was pending: ${err}`
+          );
+          throw Object.assign(new Error("client aborted the download"), {
+            clientAborted: true,
+          });
+        }
+        throw err;
+      }
 
       // to be able to use transformToWebStream(), nodejs >= 18 is needed!
       //  --> currently use response.Body with incorrect typescript types
