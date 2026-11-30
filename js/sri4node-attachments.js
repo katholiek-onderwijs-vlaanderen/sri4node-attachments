@@ -195,6 +195,52 @@ function getRootTxContext(tx) {
   return ctx;
 }
 
+/** @type {WeakMap<object, Map<string, Promise<void>>>} per outermost transaction: key -> queue */
+const keyQueuesByTx = new WeakMap();
+
+/**
+ * Serializes the operations on the same S3 objects within one (outermost) transaction. The
+ * advisory locks do not: they are reentrant within the transaction, and the fence is shared by
+ * the requests of a batch (that run in parallel, in the same transaction). Without this, one
+ * request could back up content promoted by another one before that one registered its change,
+ * and a rollback would restore that intermediate content instead of the original.
+ * Keys are taken in sorted order (no deadlock between requests of the same transaction). The
+ * returned function must be called once the S3 work is done and the changes are registered, within
+ * the same handler: holding it across a sri4node phase could deadlock the batch.
+ * @param {any} tx
+ * @param {string[]} keys
+ * @returns {Promise<() => void>} releases the keys
+ */
+async function lockKeysInProcess(tx, keys) {
+  const rootCtx = getRootTxContext(tx) ?? tx;
+  let queues = keyQueuesByTx.get(rootCtx);
+  if (!queues) {
+    queues = new Map();
+    keyQueuesByTx.set(rootCtx, queues);
+  }
+  /** @type {Array<() => void>} */
+  const releases = [];
+  for (const key of [...new Set(keys)].sort()) {
+    const previous = queues.get(key) ?? Promise.resolve();
+    /** @type {() => void} */
+    let release = () => {};
+    const current = new Promise((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    queues.set(key, tail);
+    releases.push(() => {
+      release();
+      if (queues.get(key) === tail) {
+        queues.delete(key);
+      }
+    });
+    // eslint-disable-next-line no-await-in-loop
+    await previous;
+  }
+  return () => releases.forEach((r) => r());
+}
+
 /**
  * Returns the pending S3 changes of a transaction, registering the transaction on first use: a
  * fence connection is taken from the own pool of the configuration of the route.
@@ -1854,8 +1900,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @param {string} routeId the id of the calling route (binds it to its configuration)
    * @param {IDatabase} tx
    * @param {string[]} s3filenames
-   * @returns {Promise<TPendingTx | undefined>} the pending S3 changes of the transaction, or
-   *   undefined when the plugin is not installed (then S3 changes are finalized right away)
+   * Within the transaction the objects are also locked in process (see lockKeysInProcess), until
+   * the returned unlock is called: the caller must call it (in a finally) once its S3 work is done
+   * and the changes are registered.
+   *
+   * @returns {Promise<{ pendingTx: TPendingTx | undefined, unlock: () => void }>} pendingTx: the
+   *   pending S3 changes of the transaction, or undefined when the plugin is not installed (then
+   *   S3 changes are finalized right away)
    */
   async function lockS3Objects(routeId, tx, s3filenames) {
     const keys = s3filenames.map((f) => getLockKey(f));
@@ -1872,7 +1923,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     if (pending) {
       await lockFence(pending, keys);
     }
-    return pending;
+    const unlock = await lockKeysInProcess(tx, keys);
+    return { pendingTx: pending, unlock };
   }
 
   /**
@@ -2431,6 +2483,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         let allAttachmentsWithFileObj = [];
         let allAttachmentsToHandle = [];
         let attachmentsRcvd = [];
+        /** @type {() => void} releases the in-process locks (see lockS3Objects) */
+        let unlock = () => {};
 
         try {
           let fieldsRcvd;
@@ -2462,7 +2516,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
-          const pendingTx = await lockS3Objects(routeId, tx, s3FileNamesToLock);
+          const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
+            routeId,
+            tx,
+            s3FileNamesToLock
+          );
+          unlock = unlockS3Objects;
 
           // copy attachments in case there are fileHrefs in the multipart
           copiedAttachmentsWithFileObj = await copyAttachments(
@@ -2517,6 +2576,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
             ...copiedAttachmentsWithFileObj.map((e) => e.fileObj),
             ...attachmentsRcvd,
           ]);
+        } finally {
+          unlock();
         }
 
         const response = allAttachmentsToHandle.map((file) => ({
@@ -2578,6 +2639,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       handler: async (tx, sriRequest, _customMapping, _internalUtils) => {
         /** @type { Array<TMultiPartSingleBodyForFileUploadsWithFileObj & TBodyForFileCopy> } */
         let copiedAttachmentsWithFileObj = [];
+        /** @type {() => void} releases the in-process locks (see lockS3Objects) */
+        let unlock = () => {};
 
         try {
           throwErrorWhenBodyIsMissing(sriRequest.body, sriRequest);
@@ -2600,7 +2663,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
-          const pendingTx = await lockS3Objects(routeId, tx, s3FileNamesToLock);
+          const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
+            routeId,
+            tx,
+            s3FileNamesToLock
+          );
+          unlock = unlockS3Objects;
 
           copiedAttachmentsWithFileObj = await copyAttachments(
             tx,
@@ -2633,6 +2701,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
             sriRequest,
             copiedAttachmentsWithFileObj.map((e) => e.fileObj)
           );
+        } finally {
+          unlock();
         }
 
         return {
@@ -2755,10 +2825,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         );
         // wait for requests writing the same file: otherwise their rollback could restore the
         // file after this delete was reported as successful
-        const pendingTx = await lockS3Objects(routeId, tx, [
+        const { pendingTx, unlock } = await lockS3Objects(routeId, tx, [
           getS3FileNameBySriRequestAndAttachmentFilename(sriRequest, filename),
         ]);
-        await handleFileDelete(pendingTx, sriRequest, filename);
+        try {
+          await handleFileDelete(pendingTx, sriRequest, filename);
+        } finally {
+          unlock();
+        }
         return {
           status: 204,
         };

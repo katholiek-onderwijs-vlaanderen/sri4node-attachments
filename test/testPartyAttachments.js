@@ -2086,6 +2086,73 @@ exports = module.exports = function (httpClient, type) {
       assert.equal(await countFenceLocks(), 0, "fence locks are still held");
     });
 
+    it("parallel requests of a batch that change the same attachment are serialized, a rollback restores the original", async () => {
+      const targetHref = await createParty();
+      const targetKey = targetHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "parallel.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref: targetHref },
+      ]);
+      const sourceHref = await createParty();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "par-a.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+        { remotefileName: "par-b.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // A's promotion is executed by S3 but its response is slow; B only starts working on S3 once
+      // A's content is in place, so without serialization B backs up A's (intermediate) content
+      const promotedA = signal();
+      restoreS3 = interceptS3(
+        async (command) => {
+          const isTmpCopyOfB =
+            command.constructor.name === "CopyObjectCommand" &&
+            String(command.input?.CopySource ?? "").endsWith("-par-b.png") &&
+            String(commandKey(command)).endsWith(".tmp");
+          if (isTmpCopyOfB) {
+            // bounded: with serialization B may get the lock first, then A waits for B
+            await Promise.race([promotedA.promise, new Promise((r) => setTimeout(r, 1500))]);
+          }
+        },
+        async (command, response) => {
+          const isPromotion =
+            command.constructor.name === "CopyObjectCommand" &&
+            commandKey(command) === `${targetKey}-parallel.png` &&
+            String(command.input?.CopySource ?? "").endsWith(".tmp");
+          if (isPromotion && command.input?.Metadata && !promotedA.done) {
+            promotedA.done = true;
+            promotedA.resolve();
+            await new Promise((r) => setTimeout(r, 800));
+          }
+          return response;
+        }
+      );
+
+      const copyTo = (source) => ({
+        href: `${type}/attachments/copy`,
+        verb: "POST",
+        body: createUploadBody([
+          { remotefileName: "parallel.png", attachmentKey: existingKey, resourceHref: targetHref, urlToCopy: `${sourceHref}/attachments/${source}` },
+        ]),
+      });
+      // the first sub-list runs A and B in parallel (same transaction), the second one fails
+      const res = await httpClient.post({
+        path: `${type}/batch`,
+        body: [
+          [copyTo("par-a.png"), copyTo("par-b.png")],
+          [{ href: `${type}/${uuidv4()}`, verb: "PUT", body: { type: "not-a-valid-type", name: "x", status: "active" } }],
+        ],
+      });
+      const statuses = res.body.map((r) => r.status);
+      assert.deepEqual(statuses.slice(0, 2), [200, 200], `unexpected batch results: ${JSON.stringify(res.body)}`);
+      assert.ok(statuses[2] >= 400, `unexpected batch results: ${JSON.stringify(res.body)}`);
+
+      restoreS3();
+      restoreS3 = undefined;
+      await assertNoNewTmpFiles(tmpBefore);
+      assert.deepEqual(await getTestBucketObject(`${targetKey}-parallel.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
     it("a request waits until the S3 rollback of a previous request is finished (fence)", async () => {
       const sourceHref = await createParty();
       const sourceKey = sourceHref.split("/").pop();
