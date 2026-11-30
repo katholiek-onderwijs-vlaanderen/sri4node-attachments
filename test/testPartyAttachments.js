@@ -2023,6 +2023,69 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(logs.filter((l) => l.includes("[finalize]")), [], "unexpected finalization problems");
     });
 
+    /** number of advisory locks held by the fence connections (see attachmentsPlugin) */
+    async function countFenceLocks() {
+      const { Client } = require("pg");
+      const client = new Client({ host: "localhost", port: 15435, database: "postgres", user: "postgres", password: "postgres" });
+      await client.connect();
+      try {
+        const { rows } = await client.query(
+          `SELECT count(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+           WHERE l.locktype = 'advisory' AND a.application_name = 'sri4node-attachments-fence'`
+        );
+        return rows[0].n;
+      } finally {
+        await client.end();
+      }
+    }
+
+    it("a batch that changes the same attachment twice and then fails restores the original and releases the fence", async () => {
+      const targetHref = await createParty();
+      const targetKey = targetHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "repeat.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref: targetHref },
+      ]);
+      const sourceHref = await createParty();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "src-a.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+        { remotefileName: "src-b.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      const copyTo = (source) => ({
+        href: `${type}/attachments/copy`,
+        verb: "POST",
+        body: createUploadBody([
+          { remotefileName: "repeat.png", attachmentKey: existingKey, resourceHref: targetHref, urlToCopy: `${sourceHref}/attachments/${source}` },
+        ]),
+      });
+      // sub-lists run one after the other (each in a savepoint of the batch transaction):
+      // original -> src-a -> src-b, then a failing request rolls back the whole batch
+      const res = await httpClient.post({
+        path: `${type}/batch`,
+        body: [
+          [copyTo("src-a.png")],
+          [copyTo("src-b.png")],
+          [{ href: `${type}/${uuidv4()}`, verb: "PUT", body: { type: "not-a-valid-type", name: "x", status: "active" } }],
+        ],
+      });
+      assert.ok(res.status >= 400, `the batch should fail, got ${res.status}: ${JSON.stringify(res.body)}`);
+      // both copies were executed (so there is something to undo), only the last request failed
+      const statuses = res.body.map((r) => r.status);
+      assert.deepEqual(statuses.slice(0, 2), [200, 200], `unexpected batch results: ${JSON.stringify(res.body)}`);
+      assert.ok(statuses[2] >= 400, `unexpected batch results: ${JSON.stringify(res.body)}`);
+
+      await assertNoNewTmpFiles(tmpBefore);
+      // both changes are undone in reverse order: the original is back
+      assert.deepEqual(await getTestBucketObject(`${targetKey}-repeat.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+      // the fence is released
+      for (let attempt = 0; attempt < 20 && (await countFenceLocks()) > 0; attempt++) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(await countFenceLocks(), 0, "fence locks are still held");
+    });
+
     it("a request waits until the S3 rollback of a previous request is finished (fence)", async () => {
       const sourceHref = await createParty();
       const sourceKey = sourceHref.split("/").pop();

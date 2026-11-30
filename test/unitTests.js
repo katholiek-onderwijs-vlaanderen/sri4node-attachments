@@ -99,7 +99,7 @@ describe("finalization of S3 changes after the database transaction", () => {
       any: async (sql) => fenceLog.push(sql),
       done: (kill) => fenceLog.push(kill ? "done(kill)" : "done"),
     };
-    pendingS3ChangesByTx.set(tx, Promise.resolve({ fenceConnection, fenceKeys: new Map(), changes }));
+    pendingS3ChangesByTx.set(tx.ctx, Promise.resolve({ fenceConnection, fenceKeys: new Map(), changes }));
     return fenceLog;
   }
 
@@ -148,7 +148,7 @@ describe("finalization of S3 changes after the database transaction", () => {
     await finalizeTx(tx, "afterRequest");
     assert.deepEqual(log, []);
     assert.deepEqual(fenceLog, []);
-    pendingS3ChangesByTx.delete(tx);
+    pendingS3ChangesByTx.delete(tx.ctx);
   });
 
   it("keeps the backups when the outcome is unknown (failing COMMIT)", async () => {
@@ -164,6 +164,20 @@ describe("finalization of S3 changes after the database transaction", () => {
     const tx = rolledBack();
     registerPending(tx, [recordingChange("a", log, 10)]);
     await Promise.all([finalizeTx(tx, "errorHandler"), finalizeTx(tx, "afterRequest"), finalizeTx(tx, "watchdog")]);
+    assert.deepEqual(log, ["rollback a start", "rollback a end"]);
+  });
+
+  it("finalizes the changes of a nested transaction (batch sub-list) with the outermost one", async () => {
+    const log = [];
+    const rootCtx = {};
+    // the savepoint of a batch sub-list was released (success), the batch transaction still runs
+    const savepoint = { ctx: { parent: rootCtx, finish: new Date(), success: true } };
+    registerPending({ ctx: rootCtx }, [recordingChange("a", log)]);
+    await finalizeTx(savepoint, "watchdog");
+    assert.deepEqual(log, [], "finalized at the end of the savepoint");
+    // the batch transaction is rolled back
+    Object.assign(rootCtx, { finish: new Date(), success: false, result: "txRejected" });
+    await finalizeTx({ ctx: rootCtx }, "afterRequest");
     assert.deepEqual(log, ["rollback a start", "rollback a end"]);
   });
 

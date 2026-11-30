@@ -174,8 +174,26 @@ const finalizationStateByRouteId = new Map();
 /** @type {WeakMap<object, TFinalizationState>} finalization state per sri4node configuration */
 const finalizationStateByConfig = new WeakMap();
 
-/** @type {WeakMap<object, Promise<TPendingTx>>} pending S3 changes per database transaction */
+/**
+ * @type {WeakMap<object, Promise<TPendingTx>>} pending S3 changes per database transaction, by
+ * the pg-promise context of the outermost transaction (see getRootTxContext)
+ */
 const pendingS3ChangesByTx = new WeakMap();
+
+/**
+ * Returns the pg-promise context of the outermost transaction. The requests of a batch with
+ * sub-lists get a nested transaction (a savepoint, see sri4node batchOperation): its changes are
+ * only final when the outermost transaction (sriRequest.dbT of the batch request) is committed.
+ * @param {any} tx
+ * @returns {any}
+ */
+function getRootTxContext(tx) {
+  let ctx = tx?.ctx;
+  while (ctx?.parent) {
+    ctx = ctx.parent;
+  }
+  return ctx;
+}
 
 /**
  * Returns the pending S3 changes of a transaction, registering the transaction on first use: a
@@ -186,7 +204,8 @@ const pendingS3ChangesByTx = new WeakMap();
  * @returns {Promise<TPendingTx>}
  */
 function getPendingTx(state, tx) {
-  let pendingPromise = pendingS3ChangesByTx.get(tx);
+  const rootCtx = getRootTxContext(tx);
+  let pendingPromise = pendingS3ChangesByTx.get(rootCtx);
   if (!pendingPromise) {
     pendingPromise = (async () => {
       const fenceConnection = await state.fenceDb.connect();
@@ -194,16 +213,16 @@ function getPendingTx(state, tx) {
       const pending = { fenceConnection, fenceKeys: new Map(), changes: [] };
       // the hooks finalize; this only catches a transaction that ended without them
       pending.watchdog = setInterval(() => {
-        if (tx.ctx?.finish) {
-          finalizeTx(tx, "watchdog").catch(() => {});
+        if (rootCtx.finish) {
+          finalizeTxContext(rootCtx, "watchdog").catch(() => {});
         }
       }, FINALIZATION_WATCHDOG_MS);
       pending.watchdog.unref?.();
       return pending;
     })();
     // a failure is not cached, so the next call tries again
-    pendingPromise.catch(() => pendingS3ChangesByTx.delete(tx));
-    pendingS3ChangesByTx.set(tx, pendingPromise);
+    pendingPromise.catch(() => pendingS3ChangesByTx.delete(rootCtx));
+    pendingS3ChangesByTx.set(rootCtx, pendingPromise);
   }
   return pendingPromise;
 }
@@ -232,12 +251,11 @@ async function lockFence(pending, keys) {
 
 /**
  * The outcome of a transaction, from its pg-promise context.
- * @param {any} tx
+ * @param {any} ctx the pg-promise context of the outermost transaction
  * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
  * @returns {'commit' | 'rollback' | 'running' | string} a string otherwise: unknown (with reason)
  */
-function getTxOutcome(tx, trigger) {
-  const ctx = tx.ctx;
+function getTxOutcome(ctx, trigger) {
   if (!ctx?.finish) {
     // in the errorHandler hook a running transaction is rolled back by sri4node right after
     return trigger === "errorHandler" ? "rollback" : "running";
@@ -261,11 +279,20 @@ function getTxOutcome(tx, trigger) {
 
 /**
  * Finalizes the pending S3 changes of a transaction (see above), once.
- * @param {any} tx
+ * @param {any} tx the transaction of the request (or a nested one)
  * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
  */
 async function finalizeTx(tx, trigger) {
-  const pendingPromise = tx && pendingS3ChangesByTx.get(tx);
+  const rootCtx = getRootTxContext(tx);
+  return rootCtx ? finalizeTxContext(rootCtx, trigger) : undefined;
+}
+
+/**
+ * @param {any} rootCtx the pg-promise context of the outermost transaction
+ * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
+ */
+async function finalizeTxContext(rootCtx, trigger) {
+  const pendingPromise = pendingS3ChangesByTx.get(rootCtx);
   if (!pendingPromise) {
     return;
   }
@@ -279,7 +306,7 @@ async function finalizeTx(tx, trigger) {
   if (pending.finalizing) {
     return pending.finalizing;
   }
-  const outcome = getTxOutcome(tx, trigger);
+  const outcome = getTxOutcome(rootCtx, trigger);
   if (outcome === "running") {
     return;
   }
@@ -298,7 +325,7 @@ async function finalizeTx(tx, trigger) {
         pending.changes.forEach((c) => c.onUnknown(outcome));
       }
     } finally {
-      pendingS3ChangesByTx.delete(tx);
+      pendingS3ChangesByTx.delete(rootCtx);
       try {
         await pending.fenceConnection.any("SELECT pg_advisory_unlock_all()");
         pending.fenceConnection.done();
