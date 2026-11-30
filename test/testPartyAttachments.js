@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, commandKey, listObjectsWithPrefix, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const { Readable } = require("stream");
 const { beforeEach } = require("mocha");
@@ -1435,7 +1435,7 @@ exports = module.exports = function (httpClient, type) {
       await assertNoNewTmpFiles(tmpBefore);
     });
 
-    it("a rename that succeeded on S3 but reported an error is undone as well", async () => {
+    it("a rename that succeeded on S3 but reported an error is undone, and the original is kept for recovery", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();
       const existingKey = uuidv4();
@@ -1463,14 +1463,16 @@ exports = module.exports = function (httpClient, type) {
         }
       );
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          // overwrite of the existing attachment (same key) with other content
-          { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-          // new attachment
-          { remotefileName: "fresh.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
+      const { logs } = await captureServerErrorLogs(async () => {
+        await assert.rejects(async () => {
+          const res = await doPutFiles(httpClient, type, [
+            // overwrite of the existing attachment (same key) with other content
+            { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+            // new attachment
+            { remotefileName: "fresh.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]);
+          if (res.status >= 400) throw new Error(`status ${res.status}`);
+        });
       });
       assert.equal(failedTargets.size, 2, "injected failures were not triggered");
 
@@ -1479,7 +1481,22 @@ exports = module.exports = function (httpClient, type) {
       const downloaded = await doGetStream(httpClient, `${resourceHref}/attachments/keep.png`);
       await checkStreamEqual(downloaded, fs.createReadStream("test/images/orange-boy-icon.png"));
       assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-keep.png`]);
-      await assertNoNewTmpFiles(tmpBefore);
+
+      // the outcome of the copy to keep.png is unknown, so its backup is kept and logged
+      const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+      assert.equal(leftovers.length, 1, `expected only the kept backup, got: ${leftovers.join(", ")}`);
+      const [backup] = leftovers;
+      assert.match(backup, /-backup-keep\.png\.tmp$/);
+      const allLogs = logs.join("");
+      assert.ok(allLogs.includes(backup), "the kept backup is not logged");
+      assert.ok(allLogs.includes(`${resourceKey}-fresh.png was removed`), "the removed new file is not logged");
+
+      // S3 executes the failed copy late, after the rollback: the original can still be recovered
+      await putTestBucketObject(`${resourceKey}-keep.png`, fs.readFileSync("test/images/avatar-black.png"));
+      assert.ok(
+        (await getTestBucketObject(backup)).equals(fs.readFileSync("test/images/orange-boy-icon.png")),
+        "the kept backup does not contain the original file"
+      );
     });
 
     it("a rollback does not bring back a file that was deleted concurrently", async () => {

@@ -614,6 +614,49 @@ async function listTestBucketKeys(prefix) {
 }
 
 /**
+ * Runs fn with a fresh S3 client on the test bucket, destroyed afterwards (see listTestBucketKeys).
+ * @template T
+ * @param {(s3: S3Client) => Promise<T>} fn
+ * @returns {Promise<T>}
+ */
+async function withTestBucketClient(fn) {
+  const s3 = new S3Client({
+    endpoint: "http://localhost:4566/",
+    region: "eu-west-1",
+    forcePathStyle: true,
+    credentials: { accessKeyId: "test", secretAccessKey: "test" },
+  });
+  try {
+    return await fn(s3);
+  } finally {
+    s3.destroy();
+  }
+}
+
+/**
+ * Writes an object directly in the test bucket (bypassing the plugin).
+ * @param {string} key
+ * @param {Buffer} body
+ */
+async function putTestBucketObject(key, body) {
+  await withTestBucketClient((s3) =>
+    s3.send(new S3.PutObjectCommand({ Bucket: "tests3bucket", Key: key, Body: body }))
+  );
+}
+
+/**
+ * Reads an object directly from the test bucket (bypassing the plugin).
+ * @param {string} key
+ * @returns {Promise<Buffer>}
+ */
+async function getTestBucketObject(key) {
+  return withTestBucketClient(async (s3) => {
+    const res = await s3.send(new S3.GetObjectCommand({ Bucket: "tests3bucket", Key: key }));
+    return Buffer.from(await res.Body.transformToByteArray());
+  });
+}
+
+/**
  * Lists the keys of all .tmp objects in the test bucket.
  * @returns {Promise<string[]>}
  */
@@ -755,6 +798,8 @@ exports = module.exports = {
   assertErrorInServerLogs,
   getStreamAsBuffer,
   listTmpObjects,
+  putTestBucketObject,
+  getTestBucketObject,
   interceptS3,
   commandKey,
   listObjectsWithPrefix,

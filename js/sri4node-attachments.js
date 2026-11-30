@@ -1519,6 +1519,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    *   backupFileName?: string,
    *   backupConfirmed: boolean,
    *   copyAttempted: boolean,
+   *   copyConfirmed: boolean,
    * }} TRename
    */
 
@@ -1542,6 +1543,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       backupFileName: undefined,
       backupConfirmed: false,
       copyAttempted: false,
+      copyConfirmed: false,
     }));
 
     try {
@@ -1562,6 +1564,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           debug(`Rename ${r.tmpFileName} to ${r.target}`);
           r.copyAttempted = true;
           await copyFile(r.target, r.tmpFileName, r.attachmentKey);
+          r.copyConfirmed = true;
         })
       );
     } catch (err) {
@@ -1584,14 +1587,21 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * even when it reported an error): newly created files are removed, overwritten files are
    * restored from their backup. This is safe because the caller holds the locks on the targets
    * (see lockS3Objects), so nobody else wrote them in the meantime.
-   * Backups are removed afterwards (also the ones whose creation reported an error, they may
-   * exist anyway), unless the restore failed: then the backup is kept and logged so it can be
+   *
+   * A copy whose outcome is unknown (it reported an error, e.g. a timeout) may still be executed
+   * by S3 after this rollback, and then overwrite the restored file (or recreate a removed new
+   * file). To limit that, its tmp source is removed before restoring (a copy that has not started
+   * yet can then no longer succeed), and its backup is kept and logged so the original content
+   * can always be recovered.
+   * Other backups are removed afterwards (also the ones whose creation reported an error, they
+   * may exist anyway), unless the restore failed: then the backup is kept and logged so it can be
    * restored manually.
    *
    * @param {Array<TRename>} renames
    */
   async function undoRenames(renames) {
     const attempted = renames.filter((r) => r.copyAttempted);
+    const uncertain = attempted.filter((r) => !r.copyConfirmed);
     // a copy is only attempted after all backups were confirmed, so an existing target always
     // has a confirmed backup here
     const toDelete = attempted.filter((r) => !r.existed).map((r) => r.target);
@@ -1600,19 +1610,39 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       .filter((r) => r.backupFileName && !toRestore.includes(r))
       .map((r) => r.backupFileName);
 
+    await deleteFromS3Logged(
+      uncertain.map((r) => r.tmpFileName),
+      "[undoRenames] removing the sources of the copies with an unknown outcome failed"
+    );
+
     await Promise.all(
       toRestore.map(async (r) => {
         try {
           await copyFileKeepMetadata(r.target, r.backupFileName);
-          backupsToRemove.push(r.backupFileName);
         } catch (err) {
           error({
             msg: `[undoRenames] restoring ${r.target} failed, the original file is kept as ${r.backupFileName}`,
             error: errorToLogObject(err),
           });
+          return;
+        }
+        if (r.copyConfirmed) {
+          backupsToRemove.push(r.backupFileName);
+        } else {
+          error({
+            msg: `[undoRenames] ${r.target} was restored, but the failed copy to it may still be executed by S3 and overwrite it: the original file is kept as ${r.backupFileName}`,
+          });
         }
       })
     );
+
+    uncertain
+      .filter((r) => !r.existed)
+      .forEach((r) =>
+        error({
+          msg: `[undoRenames] ${r.target} was removed, but the failed copy to it may still be executed by S3 and create it again (without a database record)`,
+        })
+      );
 
     await deleteFromS3Logged(
       [...toDelete, ...backupsToRemove],

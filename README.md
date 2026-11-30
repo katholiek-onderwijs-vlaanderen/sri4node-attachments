@@ -389,6 +389,11 @@ async function addAttachments(tx, sriReq, elements) {
 - the `routePostfix` for the download and delete are regexed to only fire on filenames. You are free to add extra routes like `/:key/attachments/:attachmentkey` if you want to handle showing a json file on that route for an attachment.
 - you can throw errors in your afterUpload function. This will rollback all filechanges in the batch.
 - uploads, copies and deletes of the same S3 files are serialized with PostgreSQL transaction-scoped advisory locks (`pg_advisory_xact_lock`), held until the transaction of the request ends. This way the rollback of a failing request can never delete or overwrite the files of a concurrent request, a file deleted by a concurrent request is never restored, and two concurrent requests can not both create a file with the same name (but another key), also across server instances (they share the database). A request writing a file that is being written by another request waits until that request is finished.
+- uploaded and copied files are first stored as temporary objects (`<uuid>-<filename>.tmp`), and an attachment that is overwritten is first backed up (`<uuid>-backup-<filename>.tmp`). These are removed when the request succeeds or is rolled back. Some objects can be left behind on purpose, and are always logged as an error:
+  - when the copy of a file to its real name fails with an unknown outcome (e.g. a timeout), S3 may still execute that copy after the rollback. The restored attachment can then be overwritten, so its backup is kept: the error log names both the attachment and its backup, so the original can be restored by hand. If the copy created a new attachment, that file is removed in the rollback, but S3 may create it again later without a database record (the log names it). Such a leftover file makes a later upload with the same filename and another key fail with `file.already.exists`, so remove it.
+  - when a restore or a cleanup fails, the objects that could not be restored or deleted are logged and kept.
+
+  We recommend a scheduled job that removes `.tmp` objects older than a few days (long enough to recover a logged backup), which also removes the leftovers of crashed server processes. An S3 lifecycle rule can not do this, because it filters on a key prefix and the tmp objects are recognized by their suffix.
 
 ### TODO
 
