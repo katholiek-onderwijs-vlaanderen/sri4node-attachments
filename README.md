@@ -393,7 +393,7 @@ async function addAttachments(tx, sriReq, elements) {
   - when the copy of a file to its real name fails with an unknown outcome (e.g. a timeout), S3 may still execute that copy after the rollback. The restored attachment can then be overwritten, so its backup is kept: the error log names both the attachment and its backup, so the original can be restored by hand. If the copy created a new attachment, that file is removed in the rollback, but S3 may create it again later without a database record (the log names it). Such a leftover file makes a later upload with the same filename and another key fail with `file.already.exists`, so remove it.
   - when a restore or a cleanup fails, the objects that could not be restored or deleted are logged and kept.
 
-  We recommend a scheduled job that removes `.tmp` objects older than a few days (long enough to recover a logged backup), which also removes the leftovers of crashed server processes. An S3 lifecycle rule can not do this, because it filters on a key prefix and the tmp objects are recognized by their suffix.
+  A scheduled cleanup job can remove leftovers of crashed server processes, but must not identify temporary objects by the `.tmp` suffix alone: valid attachment filenames can also end in `.tmp`. Consult the application's attachment metadata to exclude live attachment keys, and retain logged recovery backups long enough for manual recovery before removing any old, confirmed temporary objects.
 
 ### TODO
 
