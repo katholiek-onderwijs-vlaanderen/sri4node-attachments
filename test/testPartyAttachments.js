@@ -1943,6 +1943,26 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await getTestBucketObject(`${resourceKey}-dry-delete.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
     });
 
+    it("a dryRun delete restores the deleted file without the s3:ListBucket permission (403 for missing objects)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "dry-nolist.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      restoreS3 = emulateMissingListBucketPermission();
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}?dryRun=true` });
+      assert.equal(res.status, 204);
+      // the rollback is undone in the afterRequest hook (still without ListBucket permission)
+      await assertNoNewTmpFiles(tmpBefore);
+      restoreS3();
+      restoreS3 = undefined;
+
+      assert.deepEqual(await getTestBucketObject(`${resourceKey}-dry-nolist.png`), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
     it("a client abort after the files were promoted undoes the S3 changes", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();

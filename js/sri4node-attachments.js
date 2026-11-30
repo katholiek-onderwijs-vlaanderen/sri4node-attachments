@@ -161,7 +161,7 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  * @typedef { { fenceDb: any } } TFinalizationState
  * @typedef { {
  *   fenceConnection: any,
- *   fenceKeys: Set<string>,
+ *   fenceKeys: Map<string, Promise<unknown>>,
  *   changes: Array<TPendingS3Change>,
  *   finalizing?: Promise<void>,
  *   watchdog?: ReturnType<typeof setInterval>,
@@ -191,7 +191,7 @@ function getPendingTx(state, tx) {
     pendingPromise = (async () => {
       const fenceConnection = await state.fenceDb.connect();
       /** @type {TPendingTx} */
-      const pending = { fenceConnection, fenceKeys: new Set(), changes: [] };
+      const pending = { fenceConnection, fenceKeys: new Map(), changes: [] };
       // the hooks finalize; this only catches a transaction that ended without them
       pending.watchdog = setInterval(() => {
         if (tx.ctx?.finish) {
@@ -215,14 +215,18 @@ function getPendingTx(state, tx) {
  */
 async function lockFence(pending, keys) {
   for (const key of [...new Set(keys)].sort()) {
-    if (!pending.fenceKeys.has(key)) {
-      pending.fenceKeys.add(key);
-      // eslint-disable-next-line no-await-in-loop
-      await pending.fenceConnection.any(
+    // requests in the same transaction (a batch) share the fence: every caller waits until the
+    // lock is really acquired, not only the one that requested it
+    let acquisition = pending.fenceKeys.get(key);
+    if (!acquisition) {
+      acquisition = pending.fenceConnection.any(
         "SELECT pg_advisory_lock(hashtext($1), hashtext($2))",
         [FENCE_LOCK_NAMESPACE, key]
       );
+      pending.fenceKeys.set(key, acquisition);
     }
+    // eslint-disable-next-line no-await-in-loop
+    await acquisition;
   }
 }
 
@@ -1861,7 +1865,43 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     try {
       return (await headFromS3(s3filename)).ETag;
     } catch (err) {
-      return isS3NotFoundError(err) ? null : undefined;
+      if (isS3NotFoundError(err)) {
+        return null;
+      }
+      if (err?.$metadata?.httpStatusCode === 403 || err?.name === "Forbidden") {
+        // ambiguous: without s3:ListBucket a missing object gives 403 as well (see existsOnS3)
+        return await probeEtagByCopy(s3filename);
+      }
+      return undefined;
+    }
+  }
+
+  /**
+   * Resolves an ambiguous HEAD (403) by copying the object to a temporary probe object: a
+   * successful copy proves it exists (and gives its ETag), a 404 (NoSuchKey) proves it does not.
+   * Anything else stays unknown.
+   * @param {string} s3filename
+   * @returns {Promise<string | null | undefined>}
+   */
+  async function probeEtagByCopy(s3filename) {
+    const probeFileName = getTmpFilename(`probe-${s3filename}`);
+    try {
+      const result = await copyFileKeepMetadata(probeFileName, s3filename);
+      await deleteFromS3Logged(
+        [probeFileName],
+        `[getEtagOrNull] removing probe ${probeFileName} failed`
+      );
+      return result?.CopyObjectResult?.ETag;
+    } catch (err) {
+      if (isS3NotFoundError(err)) {
+        return null;
+      }
+      // the copy may have been executed anyway
+      await deleteFromS3Logged(
+        [probeFileName],
+        `[getEtagOrNull] removing probe ${probeFileName} failed`
+      );
+      return undefined;
     }
   }
 

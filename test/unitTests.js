@@ -99,7 +99,7 @@ describe("finalization of S3 changes after the database transaction", () => {
       any: async (sql) => fenceLog.push(sql),
       done: (kill) => fenceLog.push(kill ? "done(kill)" : "done"),
     };
-    pendingS3ChangesByTx.set(tx, Promise.resolve({ fenceConnection, fenceKeys: new Set(), changes }));
+    pendingS3ChangesByTx.set(tx, Promise.resolve({ fenceConnection, fenceKeys: new Map(), changes }));
     return fenceLog;
   }
 
@@ -165,6 +165,30 @@ describe("finalization of S3 changes after the database transaction", () => {
     registerPending(tx, [recordingChange("a", log, 10)]);
     await Promise.all([finalizeTx(tx, "errorHandler"), finalizeTx(tx, "afterRequest"), finalizeTx(tx, "watchdog")]);
     assert.deepEqual(log, ["rollback a start", "rollback a end"]);
+  });
+
+  it("lets every caller of the same transaction wait until the fence lock is acquired", async () => {
+    const lockFence = sri4nodeAttachments.__get__("lockFence");
+    let release;
+    const lockAcquired = new Promise((r) => {
+      release = r;
+    });
+    const queries = [];
+    const pending = {
+      fenceConnection: { any: async (_sql, params) => { queries.push(params[1]); await lockAcquired; } },
+      fenceKeys: new Map(),
+      changes: [],
+    };
+    const done = [];
+    // the lock is still held by a previous request that is finalizing
+    const first = lockFence(pending, ["bucket/a"]).then(() => done.push("first"));
+    const second = lockFence(pending, ["bucket/a"]).then(() => done.push("second"));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(done, [], "a caller continued before the lock was acquired");
+    release();
+    await Promise.all([first, second]);
+    assert.deepEqual(done.sort(), ["first", "second"]);
+    assert.deepEqual(queries, ["bucket/a"], "the lock is requested once");
   });
 
   describe("install binds the routes to the database of their own configuration", () => {
