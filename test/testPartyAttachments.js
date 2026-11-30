@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const { Readable } = require("stream");
 const { beforeEach } = require("mocha");
@@ -1222,13 +1222,15 @@ exports = module.exports = function (httpClient, type) {
         }
       });
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "a.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
-          { remotefileName: "b.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "a.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
+            { remotefileName: "b.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1254,13 +1256,15 @@ exports = module.exports = function (httpClient, type) {
         }
       });
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "slow.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
-          { remotefileName: "fast.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "slow.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
+            { remotefileName: "fast.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1287,13 +1291,15 @@ exports = module.exports = function (httpClient, type) {
         }
       });
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "r1.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
-          { remotefileName: "r2.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "r1.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
+            { remotefileName: "r2.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1329,13 +1335,15 @@ exports = module.exports = function (httpClient, type) {
       const state = { failed: false };
       restoreS3 = interceptS3(failRenameOf("-n2.png", state));
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "n1.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
-          { remotefileName: "n2.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "n1.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref },
+            { remotefileName: "n2.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(state.failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1356,14 +1364,16 @@ exports = module.exports = function (httpClient, type) {
       const state = { failed: false };
       restoreS3 = interceptS3(failRenameOf("-other.png", state));
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          // overwrite of the existing attachment (same key) with other content
-          { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-          { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            // overwrite of the existing attachment (same key) with other content
+            { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+            { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(state.failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1400,13 +1410,15 @@ exports = module.exports = function (httpClient, type) {
         if (isPromotionOf(command, "-shared.png")) promoted.resolve();
         return response;
       });
-      const requestA = (async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "shared.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-          { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      })();
+      const requestA = expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "shared.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+            { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       requestA.catch(() => {});
       const aState = trackSettled(requestA);
 
@@ -1421,7 +1433,7 @@ exports = module.exports = function (httpClient, type) {
         { remotefileName: "shared.png", localFilename: "test/images/little-boy-white.png", attachmentKey: existingKey, resourceHref },
       ]);
       assert.equal(responseB.status, 200);
-      await assert.rejects(requestA);
+      await requestA;
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1510,16 +1522,18 @@ exports = module.exports = function (httpClient, type) {
         }
       );
 
-      const { logs } = await captureServerErrorLogs(async () => {
-        await assert.rejects(async () => {
-          const res = await doPutFiles(httpClient, type, [
-            // overwrite of the existing attachment (same key) with other content
-            { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-            // new attachment
-            { remotefileName: "fresh.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-          ]);
-          if (res.status >= 400) throw new Error(`status ${res.status}`);
-        });
+      const logs = await captureServerLogsOrThrow(async () => {
+        await expectRequestError(
+          () =>
+            doPutFiles(httpClient, type, [
+              // overwrite of the existing attachment (same key) with other content
+              { remotefileName: "keep.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+              // new attachment
+              { remotefileName: "fresh.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+            ]),
+          500,
+          "internal.server.error"
+        );
       });
       assert.equal(failedTargets.size, 2, "injected failures were not triggered");
 
@@ -1572,13 +1586,15 @@ exports = module.exports = function (httpClient, type) {
         if (isPromotionOf(command, "-x.png")) promoted.resolve();
         return response;
       });
-      const requestA = (async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "x.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-          { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      })();
+      const requestA = expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "x.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+            { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       requestA.catch(() => {});
       const aState = trackSettled(requestA);
 
@@ -1590,7 +1606,7 @@ exports = module.exports = function (httpClient, type) {
       const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
       const responseD = await otherHttpClient.delete({ path: `${resourceHref}/attachments/${existingKey}` });
       assert.equal(responseD.status, 204);
-      await assert.rejects(requestA);
+      await requestA;
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1628,13 +1644,15 @@ exports = module.exports = function (httpClient, type) {
         if (isPromotionOf(command, "-src.png")) promoted.resolve();
         return response;
       });
-      const requestA = (async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "src.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref: sourceHref },
-          { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      })();
+      const requestA = expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "src.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref: sourceHref },
+            { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       requestA.catch(() => {});
       const aState = trackSettled(requestA);
 
@@ -1652,7 +1670,7 @@ exports = module.exports = function (httpClient, type) {
         ]),
       });
       assert.equal(responseC.status, 200);
-      await assert.rejects(requestA);
+      await requestA;
       assert.ok(failed, "injected failure was never triggered");
 
       restoreS3();
@@ -1854,13 +1872,15 @@ exports = module.exports = function (httpClient, type) {
         }
       });
 
-      await assert.rejects(async () => {
-        const res = await doPutFiles(httpClient, type, [
-          { remotefileName: "denied.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
-          { remotefileName: "sibling.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
-        ]);
-        if (res.status >= 400) throw new Error(`status ${res.status}`);
-      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "denied.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+            { remotefileName: "sibling.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
       assert.ok(denied, "the emulated 403 was never triggered");
 
       restoreS3();
@@ -2122,7 +2142,7 @@ exports = module.exports = function (httpClient, type) {
       const state = replaceDownloadBody(() => {});
 
       let reqId;
-      const { logs } = await captureServerErrorLogs(async () => {
+      const logs = await captureServerLogsOrThrow(async () => {
         await new Promise((resolve, reject) => {
           const req = http.get(
             new URL(`${resourceHref}/attachments/aborted.png`, "http://localhost:5000"),
@@ -2173,7 +2193,7 @@ exports = module.exports = function (httpClient, type) {
         }
       );
 
-      const { logs } = await captureServerErrorLogs(async () => {
+      const logs = await captureServerLogsOrThrow(async () => {
         await new Promise((resolve) => {
           const req = http.get(
             new URL(`${resourceHref}/attachments/pending.png`, "http://localhost:5000"),

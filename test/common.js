@@ -504,6 +504,20 @@ async function captureServerErrorLogs(doFn) {
 }
 
 /**
+ * Like captureServerErrorLogs, but an error of doFn (e.g. a failed assertion) is thrown again
+ * instead of being returned, so it cannot be swallowed by a caller that only reads the logs.
+ * @param {() => Promise<any>} doFn
+ * @returns {Promise<string[]>} the captured logs
+ */
+async function captureServerLogsOrThrow(doFn) {
+  const { error, failed, logs } = await captureServerErrorLogs(doFn);
+  if (failed) {
+    throw error;
+  }
+  return logs;
+}
+
+/**
  * Checks that the server logged an error with the expected code and status (for the given reqId
  * if known).
  * @param {string[]} logs
@@ -829,6 +843,7 @@ exports = module.exports = {
   copyFilesAndCheck,
   expectRequestError,
   captureServerErrorLogs,
+  captureServerLogsOrThrow,
   assertErrorInServerLogs,
   getStreamAsBuffer,
   listTmpObjects,
