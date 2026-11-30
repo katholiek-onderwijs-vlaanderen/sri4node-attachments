@@ -73,6 +73,21 @@ const S3_MAX_KEY_BYTES = 1024;
 const TMP_FILENAME_MAX_CHARS = 200;
 
 /**
+ * Keeps the end of a long filename for a tmp or backup name (the extension is the most
+ * recognizable part). Truncates by Unicode code point, not by UTF-16 code unit: a copied filename
+ * can contain e.g. emoji, and cutting inside a surrogate pair leaves an unpaired surrogate on
+ * which encodeURI (of the CopySource) throws a URIError.
+ * @param {string} filename
+ * @returns {string}
+ */
+function shortenFilenameForTmp(filename) {
+  const codePoints = Array.from(filename);
+  return codePoints.length > TMP_FILENAME_MAX_CHARS
+    ? codePoints.slice(-TMP_FILENAME_MAX_CHARS).join("")
+    : filename;
+}
+
+/**
  * Splits an array into chunks of at most size elements.
  * @template T
  * @param {Array<T>} arr
@@ -607,12 +622,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {string}
    */
   function getTmpFilename(filename) {
-    // keep the end of a long filename (the extension is the most recognizable part)
-    const shortFilename =
-      filename.length > TMP_FILENAME_MAX_CHARS
-        ? filename.slice(-TMP_FILENAME_MAX_CHARS)
-        : filename;
-    return `${uuidv4()}-${shortFilename}.tmp`;
+    return `${uuidv4()}-${shortenFilenameForTmp(filename)}.tmp`;
   }
 
   /**
