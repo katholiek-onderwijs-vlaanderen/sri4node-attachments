@@ -124,104 +124,186 @@ async function lockKeysInTx(t, keys) {
  * S3 changes (promoted uploads/copies, deleted files) are made inside the request handler, but the
  * database transaction can still be rolled back afterwards (dryRun, a client abort after the
  * handler, a failing commit, another failing request in the same batch, ...). Therefore the
- * backups of overwritten or deleted files are only removed once the transaction is known to be
- * committed; when it is rolled back, the S3 changes are undone.
+ * backups of overwritten or deleted files are only removed once the transaction is committed;
+ * when it is rolled back, the S3 changes are undone.
  *
- * This needs the sri4node hooks installed by `attachmentsPlugin` (sriConfig.plugins):
- *  - errorHandler runs before sri4node rolls back the transaction (the advisory locks are still
- *    held), so the S3 changes are undone right away
- *  - afterRequest runs after the commit or rollback
- * Both ask PostgreSQL for the outcome of the transaction (pg_xact_status, PostgreSQL >= 13), as the hooks do not
- * tell whether it was committed.
+ * This needs `attachmentsPlugin` in sriConfig.plugins. Its install:
+ *  - binds the attachment routes of that configuration to a small connection pool of its own
+ *    (same database as sri4node, so no connection is borrowed from the sri4node pool while a
+ *    request holds one, which could deadlock on a busy or small pool)
+ *  - adds an errorHandler hook (runs before sri4node rolls back the transaction) and an
+ *    afterRequest hook (runs after the commit or rollback) that finalize the S3 changes
+ *
+ * The outcome of the transaction is taken from the pg-promise transaction context (ctx.finish,
+ * ctx.success, ctx.result are set once COMMIT or ROLLBACK has been executed), no query is needed.
+ *
+ * Exclusion until the finalization is done ("fence"): the advisory locks of the transaction (see
+ * lockKeysInTx) are released by its COMMIT or ROLLBACK, before S3 is finalized. Therefore the same
+ * keys are also locked at session level on a connection of the own pool, and only released once
+ * the S3 changes are finalized. A request takes its transaction locks first and the fence locks
+ * second, so it waits for a previous request until that one is finalized as well.
+ * No deadlock: the fence connection is taken before any lock, a request only waits for a fence
+ * lock while holding the transaction lock of that key (so its previous holder already ended its
+ * transaction), and a finalization never waits for a database lock.
  */
+
+const FENCE_LOCK_NAMESPACE = "sri4node-attachments-fence";
+
+/** check interval for transactions that ended without a finalizing hook (e.g. a failing hook) */
+const FINALIZATION_WATCHDOG_MS = 1000;
 
 /**
  * @typedef { {
- *   lockKey: string,
  *   onCommit: () => Promise<void>,
  *   onRollback: () => Promise<void>,
- *   onUnknown: (status: string) => void,
+ *   onUnknown: (reason: string) => void,
  * } } TPendingS3Change
- * @typedef { { xid: string, changes: Array<TPendingS3Change> } } TPendingTx
+ * @typedef { { fenceDb: any } } TFinalizationState
+ * @typedef { {
+ *   fenceConnection: any,
+ *   fenceKeys: Set<string>,
+ *   changes: Array<TPendingS3Change>,
+ *   finalizing?: Promise<void>,
+ *   watchdog?: ReturnType<typeof setInterval>,
+ * } } TPendingTx
  */
+
+/** @type {Map<string, TFinalizationState>} finalization state of the configuration of a route */
+const finalizationStateByRouteId = new Map();
+
+/** @type {WeakMap<object, TFinalizationState>} finalization state per sri4node configuration */
+const finalizationStateByConfig = new WeakMap();
 
 /** @type {WeakMap<object, Promise<TPendingTx>>} pending S3 changes per database transaction */
 const pendingS3ChangesByTx = new WeakMap();
 
-/** set by attachmentsPlugin.install: the database used to check the outcome of a transaction */
-/** @type {any} */
-let finalizationDb;
-
 /**
- * Returns the pending S3 changes of a transaction, registering the transaction (with its id) on
- * first use.
+ * Returns the pending S3 changes of a transaction, registering the transaction on first use: a
+ * fence connection is taken from the own pool of the configuration of the route.
+ * Must be called before any advisory lock is taken in the transaction (see above).
+ * @param {TFinalizationState} state
  * @param {any} tx
  * @returns {Promise<TPendingTx>}
  */
-function getPendingTx(tx) {
-  let pending = pendingS3ChangesByTx.get(tx);
-  if (!pending) {
-    pending = tx
-      .one("SELECT pg_current_xact_id()::text AS xid")
-      .then(({ xid }) => ({ xid, changes: [] }));
-    // a failed query is not cached, so the next call tries again
-    pending.catch(() => pendingS3ChangesByTx.delete(tx));
-    pendingS3ChangesByTx.set(tx, pending);
+function getPendingTx(state, tx) {
+  let pendingPromise = pendingS3ChangesByTx.get(tx);
+  if (!pendingPromise) {
+    pendingPromise = (async () => {
+      const fenceConnection = await state.fenceDb.connect();
+      /** @type {TPendingTx} */
+      const pending = { fenceConnection, fenceKeys: new Set(), changes: [] };
+      // the hooks finalize; this only catches a transaction that ended without them
+      pending.watchdog = setInterval(() => {
+        if (tx.ctx?.finish) {
+          finalizeTx(tx, "watchdog").catch(() => {});
+        }
+      }, FINALIZATION_WATCHDOG_MS);
+      pending.watchdog.unref?.();
+      return pending;
+    })();
+    // a failure is not cached, so the next call tries again
+    pendingPromise.catch(() => pendingS3ChangesByTx.delete(tx));
+    pendingS3ChangesByTx.set(tx, pendingPromise);
   }
-  return pending;
+  return pendingPromise;
 }
 
 /**
- * Finalizes the pending S3 changes of the transaction of the request (see above).
- * @param {any} sriRequest
- * @param {'errorHandler' | 'afterRequest'} hook
+ * Takes the fence locks of the keys (see above), held until the S3 changes are finalized.
+ * @param {TPendingTx} pending
+ * @param {string[]} keys
  */
-async function finalizePendingS3Changes(sriRequest, hook) {
-  const tx = sriRequest?.dbT;
+async function lockFence(pending, keys) {
+  for (const key of [...new Set(keys)].sort()) {
+    if (!pending.fenceKeys.has(key)) {
+      pending.fenceKeys.add(key);
+      // eslint-disable-next-line no-await-in-loop
+      await pending.fenceConnection.any(
+        "SELECT pg_advisory_lock(hashtext($1), hashtext($2))",
+        [FENCE_LOCK_NAMESPACE, key]
+      );
+    }
+  }
+}
+
+/**
+ * The outcome of a transaction, from its pg-promise context.
+ * @param {any} tx
+ * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
+ * @returns {'commit' | 'rollback' | 'running' | string} a string otherwise: unknown (with reason)
+ */
+function getTxOutcome(tx, trigger) {
+  const ctx = tx.ctx;
+  if (!ctx?.finish) {
+    // in the errorHandler hook a running transaction is rolled back by sri4node right after
+    return trigger === "errorHandler" ? "rollback" : "running";
+  }
+  if (ctx.success) {
+    return "commit";
+  }
+  // sri4node rejects the transaction callback with "txRejected" to roll back; a failing
+  // ROLLBACK because of a lost connection also ends in a rollback (by the server)
+  const reason = ctx.result;
+  if (
+    reason === "txRejected" ||
+    (reason?.query === "rollback" &&
+      reason?.message === "Client has encountered a connection error and is not queryable")
+  ) {
+    return "rollback";
+  }
+  // e.g. a failing COMMIT: committed or not is unknown
+  return `unknown (${reason?.message ?? reason})`;
+}
+
+/**
+ * Finalizes the pending S3 changes of a transaction (see above), once.
+ * @param {any} tx
+ * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
+ */
+async function finalizeTx(tx, trigger) {
   const pendingPromise = tx && pendingS3ChangesByTx.get(tx);
   if (!pendingPromise) {
     return;
   }
-  pendingS3ChangesByTx.delete(tx);
   /** @type {TPendingTx} */
   let pending;
   try {
     pending = await pendingPromise;
   } catch {
-    return; // no transaction id, so no S3 change was made
+    return; // no fence connection, so no S3 change was made
   }
-  if (!pending.changes.length) {
+  if (pending.finalizing) {
+    return pending.finalizing;
+  }
+  const outcome = getTxOutcome(tx, trigger);
+  if (outcome === "running") {
     return;
   }
-
-  let status;
-  try {
-    ({ status } = await finalizationDb.one(
-      "SELECT pg_xact_status($1::xid8) AS status",
-      [pending.xid]
-    ));
-  } catch (err) {
-    status = `unknown (${err})`;
-  }
-
-  if (status === "committed") {
-    await Promise.all(pending.changes.map((c) => c.onCommit()));
-  } else if (status === "in progress" && hook === "errorHandler") {
-    // sri4node rolls back the transaction right after the errorHandler hooks: undo now, while the
-    // locks of the transaction are still held
-    await Promise.all(pending.changes.map((c) => c.onRollback()));
-  } else if (status === "aborted") {
-    // the locks were released by the rollback: take them again before undoing
-    await finalizationDb.tx(async (t) => {
-      await lockKeysInTx(
-        t,
-        pending.changes.map((c) => c.lockKey)
-      );
-      await Promise.all(pending.changes.map((c) => c.onRollback()));
-    });
-  } else {
-    pending.changes.forEach((c) => c.onUnknown(status));
-  }
+  pending.finalizing = (async () => {
+    clearInterval(pending.watchdog);
+    try {
+      if (outcome === "commit") {
+        await Promise.all(pending.changes.map((c) => c.onCommit()));
+      } else if (outcome === "rollback") {
+        // one at a time in reverse order: the same file can have been changed more than once
+        for (const change of [...pending.changes].reverse()) {
+          // eslint-disable-next-line no-await-in-loop
+          await change.onRollback();
+        }
+      } else {
+        pending.changes.forEach((c) => c.onUnknown(outcome));
+      }
+    } finally {
+      pendingS3ChangesByTx.delete(tx);
+      try {
+        await pending.fenceConnection.any("SELECT pg_advisory_unlock_all()");
+        pending.fenceConnection.done();
+      } catch {
+        pending.fenceConnection.done(true); // closing the connection releases its locks
+      }
+    }
+  })();
+  return pending.finalizing;
 }
 
 /**
@@ -231,7 +313,7 @@ async function finalizePendingS3Changes(sriRequest, hook) {
 function finalizationHook(hook) {
   return async (sriRequest) => {
     try {
-      await finalizePendingS3Changes(sriRequest, hook);
+      await finalizeTx(sriRequest?.dbT, hook);
     } catch (err) {
       // eslint-disable-next-line no-console
       console.error(`[sri4node-attachments] finalizing S3 changes in ${hook} failed`, err);
@@ -239,27 +321,54 @@ function finalizationHook(hook) {
   };
 }
 
-/** @type {WeakSet<object>} sri4node configurations the hooks were added to */
-const configsWithHooks = new WeakSet();
+/** property on the custom routes of this module, to bind them to their configuration */
+const ROUTE_ID_PROPERTY = "sri4nodeAttachmentsRouteId";
 
 /**
- * sri4node plugin that installs the hooks to finalize the S3 changes after the database
- * transaction has ended. Add it to sriConfig.plugins (it is also returned by the factory as
- * `plugin`). Without it, backups are removed right after the promotion (as before), so S3
- * changes are not undone when the transaction is rolled back after the handler.
+ * sri4node plugin that finalizes the S3 changes after the database transaction has ended (see
+ * above). Add it to sriConfig.plugins (it is also returned by the factory as `plugin`). Without
+ * it, backups are removed right after the promotion (as before), so S3 changes are not undone
+ * when the transaction is rolled back after the handler.
  */
 const attachmentsPlugin = {
   uuid: "3f6c1d2e-8a4b-4c7e-9b1a-5d2e6f7a8b9c",
   /**
    * @param {any} sriConfig
-   * @param {any} db
+   * @param {any} db the sri4node database (pg-promise) for writing
    */
   install(sriConfig, db) {
-    finalizationDb = db;
-    if (configsWithHooks.has(sriConfig)) {
+    if (finalizationStateByConfig.has(sriConfig)) {
       return;
     }
-    configsWithHooks.add(sriConfig);
+    // a pool of its own on the same database, as large as the sri4node pool (every writing
+    // request holds one fence connection until it is finalized)
+    const cn = typeof db.$cn === "string" ? { connectionString: db.$cn } : { ...db.$cn };
+    const fenceDb = db.$config.pgp({
+      ...cn,
+      application_name: "sri4node-attachments-fence",
+      max: db.$pool?.options?.max ?? 10,
+      allowExitOnIdle: true,
+    });
+    /** @type {TFinalizationState} */
+    const state = { fenceDb };
+    finalizationStateByConfig.set(sriConfig, state);
+
+    (sriConfig.resources || []).forEach((resource) =>
+      (resource.customRoutes || []).forEach((route) => {
+        const routeId = route?.[ROUTE_ID_PROPERTY];
+        if (routeId === undefined) {
+          return;
+        }
+        const existing = finalizationStateByRouteId.get(routeId);
+        if (existing && existing !== state) {
+          throw new Error(
+            "[sri4node-attachments] an attachment route object is used in more than one sri4node configuration: create the routes per configuration"
+          );
+        }
+        finalizationStateByRouteId.set(routeId, state);
+      })
+    );
+
     sriConfig.errorHandler = [
       ...(sriConfig.errorHandler || []),
       finalizationHook("errorHandler"),
@@ -268,6 +377,15 @@ const attachmentsPlugin = {
       ...(sriConfig.afterRequest || []),
       finalizationHook("afterRequest"),
     ];
+  },
+  /**
+   * @param {any} sriConfig
+   */
+  async close(sriConfig) {
+    const state = finalizationStateByConfig.get(sriConfig);
+    if (state) {
+      await state.fenceDb.$pool.end();
+    }
   },
 };
 
@@ -990,17 +1108,17 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
-   * Deletes the file of an attachment. With the finalization hooks installed, a backup is kept
-   * until the database transaction is committed, so the file can be restored when it is rolled
-   * back (see finalizePendingS3Changes).
+   * Deletes the file of an attachment. With the plugin installed, a backup is kept until the
+   * database transaction is committed, so the file can be restored when it is rolled back (see
+   * attachmentsPlugin).
    * The caller must hold the lock on the file (see lockS3Objects).
    *
-   * @param {IDatabase} tx
+   * @param {TPendingTx | undefined} pendingTx see lockS3Objects
    * @param {TSriRequest} sriRequest
    * @param {string} filename
    * @returns {Promise<void>}
    */
-  async function handleFileDelete(tx, sriRequest, filename) {
+  async function handleFileDelete(pendingTx, sriRequest, filename) {
     const remoteFilename = getS3FileNameBySriRequestAndAttachmentFilename(
       sriRequest,
       filename
@@ -1022,9 +1140,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       });
     };
 
-    const pendingTx = await getPendingTxIfFinalized(tx);
     /** @type {string | undefined} */
     let backupFileName;
+    /** @type {TS3Change | undefined} */
+    let change;
     if (pendingTx) {
       backupFileName = getTmpFilename(`backup-${filename}`);
       try {
@@ -1040,16 +1159,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         backupFileName = undefined; // nothing to delete
       }
       if (backupFileName) {
-        // registered before the delete: a delete that reports an error may still be executed
-        pendingTx.changes.push(
-          pendingS3Change({ target: remoteFilename, backupFileName, expectedEtag: null })
-        );
+        // registered before the delete as uncertain: a delete that reports an error (e.g. a
+        // timeout) may still be executed by S3 later
+        change = { target: remoteFilename, backupFileName, expectedEtag: null, uncertain: true };
+        pendingTx.changes.push(pendingS3Change(change));
       }
     }
 
     debug(`Deleting file ${remoteFilename}`);
     try {
       await deleteFromS3([remoteFilename]);
+      if (change) {
+        change.uncertain = false;
+      }
     } catch (err) {
       throw deleteFailed(err);
     }
@@ -1687,23 +1809,39 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     }
   }
 
+  let warnedNoFinalization = false;
+
   /**
    * Takes a transaction-scoped PostgreSQL advisory lock per S3 object. The locks are held until
    * the transaction of the request ends, so the existence check/backup/promotion/rollback
    * sequence of requests (also on other server instances, they share the database) that write
-   * the same S3 objects is serialized: another request can only check and promote its files
-   * after this request has rolled back its S3 changes, or after its database changes have been
-   * committed.
+   * the same S3 objects is serialized. With the plugin installed (see attachmentsPlugin), the
+   * objects are also fenced until the S3 changes of the request are finalized after the end of
+   * the transaction, so another request can only use them after they were committed or undone.
    * Locks are taken in sorted order to avoid deadlocks between requests.
    *
+   * @param {string} routeId the id of the calling route (binds it to its configuration)
    * @param {IDatabase} tx
    * @param {string[]} s3filenames
+   * @returns {Promise<TPendingTx | undefined>} the pending S3 changes of the transaction, or
+   *   undefined when the plugin is not installed (then S3 changes are finalized right away)
    */
-  async function lockS3Objects(tx, s3filenames) {
-    await lockKeysInTx(
-      tx,
-      s3filenames.map((f) => getLockKey(f))
-    );
+  async function lockS3Objects(routeId, tx, s3filenames) {
+    const keys = s3filenames.map((f) => getLockKey(f));
+    const state = finalizationStateByRouteId.get(routeId);
+    if (!state && !warnedNoFinalization) {
+      warnedNoFinalization = true;
+      error({
+        msg: "[sri4node-attachments] the plugin is not in sriConfig.plugins: S3 changes are not undone when the database transaction is rolled back after the handler (add `plugin` of the attachment utils to sriConfig.plugins)",
+      });
+    }
+    // the fence connection is taken before any lock (see attachmentsPlugin)
+    const pending = state ? await getPendingTx(state, tx) : undefined;
+    await lockKeysInTx(tx, keys);
+    if (pending) {
+      await lockFence(pending, keys);
+    }
+    return pending;
   }
 
   /**
@@ -1712,28 +1850,6 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    */
   function getLockKey(s3filename) {
     return `${fullPluginConfig.s3bucket}/${s3filename}`;
-  }
-
-  let warnedNoFinalization = false;
-
-  /**
-   * Returns the pending S3 changes of the transaction, or undefined when the hooks to finalize
-   * them are not installed (then the caller finalizes right away, as before).
-   * Must be called before the S3 changes are made: it reads the transaction id.
-   * @param {IDatabase} tx
-   * @returns {Promise<TPendingTx | undefined>}
-   */
-  async function getPendingTxIfFinalized(tx) {
-    if (!finalizationDb) {
-      if (!warnedNoFinalization) {
-        warnedNoFinalization = true;
-        error({
-          msg: "[sri4node-attachments] the plugin is not in sriConfig.plugins: S3 changes are not undone when the database transaction is rolled back after the handler (add `plugin` of the attachment utils to sriConfig.plugins)",
-        });
-      }
-      return undefined;
-    }
-    return getPendingTx(tx);
   }
 
   /**
@@ -1750,64 +1866,80 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
-   * Creates a pending S3 change (see finalizePendingS3Changes): on commit the backup is removed,
-   * on rollback the change is undone.
-   * @param {{ target: string, backupFileName?: string, expectedEtag: string | null }} change
+   * @typedef { {
+   *   target: string,
+   *   backupFileName?: string,
+   *   expectedEtag: string | null,
+   *   uncertain?: boolean,
+   * } } TS3Change
    *  expectedEtag: the ETag of the target after the change (null: the target was deleted)
+   *  uncertain: the change reported an error, so S3 may still execute it later
+   */
+
+  /**
+   * Creates a pending S3 change (see attachmentsPlugin): on commit the backup is removed, on
+   * rollback the change is undone. The change object can still be updated (uncertain).
+   * @param {TS3Change} change
    * @returns {TPendingS3Change}
    */
-  function pendingS3Change({ target, backupFileName, expectedEtag }) {
-    const kept = backupFileName
-      ? `, the previous version is kept as ${backupFileName}`
-      : "";
+  function pendingS3Change(change) {
     return {
-      lockKey: getLockKey(target),
       onCommit: async () => {
-        if (backupFileName) {
+        if (change.backupFileName) {
           await deleteFromS3Logged(
-            [backupFileName],
-            `[finalize] removing backup ${backupFileName} after the commit failed`
+            [change.backupFileName],
+            `[finalize] removing backup ${change.backupFileName} after the commit failed`
           );
         }
       },
-      onRollback: () => undoS3Change(target, backupFileName, expectedEtag),
-      onUnknown: (status) =>
+      onRollback: () => undoS3Change(change),
+      onUnknown: (reason) =>
         error({
-          msg: `[finalize] the outcome of the database transaction is unknown (${status}): ${target} is left as is${kept}`,
+          msg: `[finalize] the outcome of the database transaction is ${reason}: ${change.target} is left as is${
+            change.backupFileName
+              ? `, the previous version is kept as ${change.backupFileName}`
+              : ""
+          }`,
         }),
     };
   }
 
   /**
    * Undoes an S3 change after its database transaction was rolled back: restores the target from
-   * the backup, or removes it when it was new. Only when the target is still as this change left
-   * it: otherwise it was changed by someone else afterwards (or the change did not happen) and it
-   * is left as is.
-   * @param {string} target
-   * @param {string | undefined} backupFileName
-   * @param {string | null} expectedEtag
+   * the backup, or removes it when it was new. The fence (see attachmentsPlugin) is still held,
+   * so nobody else changed the target in the meantime; the target is only changed when it is
+   * still as this change left it (otherwise the change did not happen, e.g. a failed delete).
+   *
+   * For an uncertain change (it reported an error, e.g. a timeout) S3 may still execute it after
+   * this undo, e.g. a late delete removes the restored file. Its backup is then always kept and
+   * logged, so the previous version can be restored by hand.
+   * @param {TS3Change} change
    */
-  async function undoS3Change(target, backupFileName, expectedEtag) {
+  async function undoS3Change({ target, backupFileName, expectedEtag, uncertain }) {
     const kept = backupFileName
       ? `, the previous version is kept as ${backupFileName}`
       : "";
     const current = await getEtagOrNull(target);
     if (current === undefined || current !== expectedEtag) {
-      // e.g. a failed delete: the target still holds the previous version, the backup is not needed
-      if (
+      // the change did not happen (e.g. a failed delete): the target holds the previous version
+      const unchanged =
         backupFileName &&
         current &&
-        current === (await getEtagOrNull(backupFileName))
-      ) {
+        current === (await getEtagOrNull(backupFileName));
+      if (unchanged && !uncertain) {
         await deleteFromS3Logged(
           [backupFileName],
           `[finalize] removing backup ${backupFileName} failed`
         );
-        return;
+      } else if (unchanged) {
+        error({
+          msg: `[finalize] the change of ${target} reported an error and may still be executed by S3 later${kept}`,
+        });
+      } else {
+        error({
+          msg: `[finalize] the database transaction was rolled back, but ${target} is not as the request left it (or its state is unknown): it is left as is${kept}`,
+        });
       }
-      error({
-        msg: `[finalize] the database transaction was rolled back, but ${target} is not as the request left it (changed by someone else, or unknown): it is left as is${kept}`,
-      });
       return;
     }
     try {
@@ -1823,7 +1955,11 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       });
       return;
     }
-    if (backupFileName) {
+    if (uncertain) {
+      error({
+        msg: `[finalize] ${target} was restored, but the failed change to it may still be executed by S3 later${kept}`,
+      });
+    } else if (backupFileName) {
       await deleteFromS3Logged(
         [backupFileName],
         `[finalize] removing backup ${backupFileName} failed`
@@ -1904,13 +2040,11 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * This function will rename the uploaded / copied attachments from
    * their temporarily filenames to their real filenames.
    * The caller must hold the locks on the real filenames (see lockS3Objects).
-   * @param {IDatabase} tx the transaction of the request (see finalizePendingS3Changes)
+   * @param {TPendingTx | undefined} pendingTx see lockS3Objects
    * @param {*} attachmentsWithFileObj
    * @returns
    */
-  async function renameAttachmentsToRealNames(tx, attachmentsWithFileObj) {
-    // read the transaction id before anything is changed on S3
-    const pendingTx = await getPendingTxIfFinalized(tx);
+  async function renameAttachmentsToRealNames(pendingTx, attachmentsWithFileObj) {
     // NOTE: an S3 copy that reports an error may still have been executed (e.g. a timeout after
     // S3 did the copy), so the state is tracked as 'attempted' instead of 'succeeded'.
     /** @type {Array<TRename>} */
@@ -2209,7 +2343,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     runAfterUpload,
     getResourceForCopy = defaultGetResourceForCopy
   ) {
+    // binds the route to its sri4node configuration (see attachmentsPlugin)
+    const routeId = uuidv4();
     return {
+      [ROUTE_ID_PROPERTY]: routeId,
       routePostfix: "/attachments",
       httpMethods: ["POST"],
       readOnly: false,
@@ -2258,7 +2395,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
-          await lockS3Objects(tx, s3FileNamesToLock);
+          const pendingTx = await lockS3Objects(routeId, tx, s3FileNamesToLock);
 
           // copy attachments in case there are fileHrefs in the multipart
           copiedAttachmentsWithFileObj = await copyAttachments(
@@ -2307,7 +2444,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
 
           // all files are now uploaded into their TMP versions,
           // rename the files to their real names now.
-          await renameAttachmentsToRealNames(tx, allAttachmentsWithFileObj);
+          await renameAttachmentsToRealNames(pendingTx, allAttachmentsWithFileObj);
         } catch (err) {
           await handleErrorDuringUploadOrCopy(err, sriRequest, [
             ...copiedAttachmentsWithFileObj.map((e) => e.fileObj),
@@ -2357,7 +2494,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     runAfterUpload,
     getResourceForCopy = defaultGetResourceForCopy
   ) {
+    // binds the route to its sri4node configuration (see attachmentsPlugin)
+    const routeId = uuidv4();
     return {
+      [ROUTE_ID_PROPERTY]: routeId,
       routePostfix: "/attachments/copy",
       httpMethods: ["POST"],
       readOnly: false,
@@ -2393,7 +2533,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
-          await lockS3Objects(tx, s3FileNamesToLock);
+          const pendingTx = await lockS3Objects(routeId, tx, s3FileNamesToLock);
 
           copiedAttachmentsWithFileObj = await copyAttachments(
             tx,
@@ -2419,7 +2559,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
 
           // all files are now uploaded into their TMP versions,
           // rename the files to their real names now.
-          await renameAttachmentsToRealNames(tx, copiedAttachmentsWithFileObj);
+          await renameAttachmentsToRealNames(pendingTx, copiedAttachmentsWithFileObj);
         } catch (err) {
           await handleErrorDuringUploadOrCopy(
             err,
@@ -2523,7 +2663,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {TCustomRoute}
    */
   function customRouteForDelete(getFileNameHandler, afterHandler) {
+    // binds the route to its sri4node configuration (see attachmentsPlugin)
+    const routeId = uuidv4();
     return {
+      [ROUTE_ID_PROPERTY]: routeId,
       routePostfix: "/:key/attachments/:attachmentKey([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
       readOnly: false,
       httpMethods: ["DELETE"],
@@ -2545,10 +2688,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         );
         // wait for requests writing the same file: otherwise their rollback could restore the
         // file after this delete was reported as successful
-        await lockS3Objects(tx, [
+        const pendingTx = await lockS3Objects(routeId, tx, [
           getS3FileNameBySriRequestAndAttachmentFilename(sriRequest, filename),
         ]);
-        await handleFileDelete(tx, sriRequest, filename);
+        await handleFileDelete(pendingTx, sriRequest, filename);
         return {
           status: 204,
         };

@@ -85,3 +85,114 @@ describe("chunkArray (used to stay within the S3 DeleteObjects limit)", () => {
     assert.deepEqual(chunkArray(keys, S3_DELETE_MAX_KEYS).map((c) => c.length), [1000]);
   });
 });
+
+describe("finalization of S3 changes after the database transaction", () => {
+  const finalizeTx = sri4nodeAttachments.__get__("finalizeTx");
+  const pendingS3ChangesByTx = sri4nodeAttachments.__get__("pendingS3ChangesByTx");
+  const attachmentsPlugin = sri4nodeAttachments.__get__("attachmentsPlugin");
+  const finalizationStateByRouteId = sri4nodeAttachments.__get__("finalizationStateByRouteId");
+
+  /** registers pending changes for a fake transaction, returns the fence connection log */
+  function registerPending(tx, changes) {
+    const fenceLog = [];
+    const fenceConnection = {
+      any: async (sql) => fenceLog.push(sql),
+      done: (kill) => fenceLog.push(kill ? "done(kill)" : "done"),
+    };
+    pendingS3ChangesByTx.set(tx, Promise.resolve({ fenceConnection, fenceKeys: new Set(), changes }));
+    return fenceLog;
+  }
+
+  /** a change that records its calls (with a delay, to detect parallel undo) */
+  function recordingChange(name, log, delayMs = 0) {
+    const record = (what) => async () => {
+      log.push(`${what} ${name} start`);
+      await new Promise((r) => setTimeout(r, delayMs));
+      log.push(`${what} ${name} end`);
+    };
+    return { onCommit: record("commit"), onRollback: record("rollback"), onUnknown: (reason) => log.push(`unknown ${name} ${reason}`) };
+  }
+
+  const rolledBack = () => ({ ctx: { finish: new Date(), success: false, result: "txRejected" } });
+
+  it("undoes the changes one at a time in reverse order (same file changed twice)", async () => {
+    const log = [];
+    const tx = rolledBack();
+    const fenceLog = registerPending(tx, [recordingChange("first", log, 30), recordingChange("second", log, 10)]);
+    await finalizeTx(tx, "afterRequest");
+    assert.deepEqual(log, ["rollback second start", "rollback second end", "rollback first start", "rollback first end"]);
+    // the fence is released after the undo
+    assert.deepEqual(fenceLog, ["SELECT pg_advisory_unlock_all()", "done"]);
+  });
+
+  it("removes the backups after a commit", async () => {
+    const log = [];
+    const tx = { ctx: { finish: new Date(), success: true, result: undefined } };
+    registerPending(tx, [recordingChange("a", log)]);
+    await finalizeTx(tx, "afterRequest");
+    assert.deepEqual(log, ["commit a start", "commit a end"]);
+  });
+
+  it("undoes a running transaction in the errorHandler (sri4node rolls it back right after)", async () => {
+    const log = [];
+    const tx = { ctx: {} };
+    registerPending(tx, [recordingChange("a", log)]);
+    await finalizeTx(tx, "errorHandler");
+    assert.deepEqual(log, ["rollback a start", "rollback a end"]);
+  });
+
+  it("waits for a running transaction in afterRequest (keeps the fence)", async () => {
+    const log = [];
+    const tx = { ctx: {} };
+    const fenceLog = registerPending(tx, [recordingChange("a", log)]);
+    await finalizeTx(tx, "afterRequest");
+    assert.deepEqual(log, []);
+    assert.deepEqual(fenceLog, []);
+    pendingS3ChangesByTx.delete(tx);
+  });
+
+  it("keeps the backups when the outcome is unknown (failing COMMIT)", async () => {
+    const log = [];
+    const tx = { ctx: { finish: new Date(), success: false, result: new Error("connection lost during commit") } };
+    registerPending(tx, [recordingChange("a", log)]);
+    await finalizeTx(tx, "errorHandler");
+    assert.deepEqual(log, ["unknown a unknown (connection lost during commit)"]);
+  });
+
+  it("finalizes only once (hooks and watchdog)", async () => {
+    const log = [];
+    const tx = rolledBack();
+    registerPending(tx, [recordingChange("a", log, 10)]);
+    await Promise.all([finalizeTx(tx, "errorHandler"), finalizeTx(tx, "afterRequest"), finalizeTx(tx, "watchdog")]);
+    assert.deepEqual(log, ["rollback a start", "rollback a end"]);
+  });
+
+  describe("install binds the routes to the database of their own configuration", () => {
+    function fakeDb(name) {
+      return {
+        $cn: { host: name, max: 3 },
+        $pool: { options: { max: 3 } },
+        $config: { pgp: (cn) => ({ name: `fence of ${cn.host}`, cn }) },
+      };
+    }
+
+    it("uses a pool of its own per configuration", () => {
+      const route1 = { sri4nodeAttachmentsRouteId: "route-1" };
+      const route2 = { sri4nodeAttachmentsRouteId: "route-2" };
+      attachmentsPlugin.install({ resources: [{ customRoutes: [route1] }] }, fakeDb("db1"));
+      attachmentsPlugin.install({ resources: [{ customRoutes: [route2] }] }, fakeDb("db2"));
+      assert.equal(finalizationStateByRouteId.get("route-1").fenceDb.name, "fence of db1");
+      assert.equal(finalizationStateByRouteId.get("route-2").fenceDb.name, "fence of db2");
+      assert.equal(finalizationStateByRouteId.get("route-1").fenceDb.cn.application_name, "sri4node-attachments-fence");
+    });
+
+    it("refuses a route object that is used in two configurations", () => {
+      const route = { sri4nodeAttachmentsRouteId: "route-shared" };
+      attachmentsPlugin.install({ resources: [{ customRoutes: [route] }] }, fakeDb("db1"));
+      assert.throws(
+        () => attachmentsPlugin.install({ resources: [{ customRoutes: [route] }] }, fakeDb("db2")),
+        /more than one sri4node configuration/
+      );
+    });
+  });
+});

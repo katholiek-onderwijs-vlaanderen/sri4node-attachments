@@ -2003,6 +2003,96 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(logs.filter((l) => l.includes("[finalize]")), [], "unexpected finalization problems");
     });
 
+    it("a request waits until the S3 rollback of a previous request is finished (fence)", async () => {
+      const sourceHref = await createParty();
+      const sourceKey = sourceHref.split("/").pop();
+      const targetHref = await createParty();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "fenced.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref: sourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // request A (dryRun) overwrites fenced.png; the restore after its rollback is slow
+      const restoring = signal();
+      restoreS3 = interceptS3(async (command) => {
+        const isRestore =
+          command.constructor.name === "CopyObjectCommand" &&
+          commandKey(command) === `${sourceKey}-fenced.png` &&
+          String(command.input?.CopySource ?? "").includes("-backup-fenced.png");
+        if (isRestore) {
+          restoring.resolve();
+          await new Promise((r) => setTimeout(r, 800));
+        }
+      });
+      const responseA = await doPutFiles(
+        httpClient,
+        type,
+        [{ remotefileName: "fenced.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref: sourceHref }],
+        "dryRun=true"
+      );
+      assert.equal(responseA.status, 200);
+
+      // request B copies fenced.png while A is restoring it (A's transaction already ended):
+      // B must wait for the restore, otherwise it copies the content of the rolled back request
+      await restoring.promise;
+      const responseB = await httpClient.post({
+        path: `${type}/attachments/copy`,
+        body: createUploadBody([
+          { attachmentKey: uuidv4(), resourceHref: targetHref, urlToCopy: `${sourceHref}/attachments/fenced.png` },
+        ]),
+      });
+      assert.equal(responseB.status, 200);
+
+      restoreS3();
+      restoreS3 = undefined;
+      const downloaded = await doGetStream(httpClient, `${targetHref}/attachments/fenced.png`);
+      await checkStreamEqual(downloaded, fs.createReadStream("test/images/orange-boy-icon.png"));
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("a delete that reported an error but was executed is restored, and its backup is kept", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "late-delete.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-late-delete.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // the delete is executed by S3, but the client gets an error (e.g. a timeout)
+      let failed = false;
+      restoreS3 = interceptS3(
+        () => {},
+        (command, response) => {
+          const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [];
+          if (command.constructor.name === "DeleteObjectsCommand" && keys.includes(target) && !failed) {
+            failed = true;
+            throw new Error("injected error after the delete was executed");
+          }
+          return response;
+        }
+      );
+
+      const logs = await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+      });
+      assert.ok(failed, "injected failure was never triggered");
+
+      restoreS3();
+      restoreS3 = undefined;
+      // restored, but S3 may still execute the delete later: the backup is kept and logged
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
+      const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+      assert.equal(leftovers.length, 1, `expected only the kept backup, got: ${leftovers.join(", ")}`);
+      const [backup] = leftovers;
+      assert.match(backup, /-backup-late-delete\.png\.tmp$/);
+      assert.ok(logs.join("").includes(backup), "the kept backup is not logged");
+      assert.deepEqual(await getTestBucketObject(backup), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
     it("upload + copy in one request where the last one fails leaves no tmp files", async () => {
       const body = { type: "person", name: "test user", status: "active" };
       const [resourceKey, key1, key2, key3, key4] = Array.from({ length: 5 }, () => uuidv4());
