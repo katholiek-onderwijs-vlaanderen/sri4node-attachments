@@ -1936,16 +1936,60 @@ exports = module.exports = function (httpClient, type) {
       ]);
       const tmpBefore = new Set(await listTmpObjects());
 
+      // the log line must be written before the target is overwritten (a crash right after the
+      // promotion must still leave the mapping in the logs): a marker is logged at the promotion
+      const marker = "<<promotion of logged.png>>";
       const logs = await captureServerLogsOrThrow(async () => {
+        restoreS3 = interceptS3(async (command) => {
+          if (
+            command.constructor.name === "CopyObjectCommand" &&
+            String(commandKey(command)) === `${resourceKey}-logged.png` &&
+            String(command.input?.CopySource ?? "").endsWith(".tmp")
+          ) {
+            process.stdout.write(`${marker}\n`);
+          }
+        });
         await uploadFilesAndCheck(httpClient, [
           { remotefileName: "logged.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
         ]);
       });
-      const line = logs.join("").split("\n").find((l) => l.includes(`${resourceKey}-logged.png changed`));
-      assert.ok(line, "the backup was not logged");
-      assert.match(line, /previous version is kept as \S+-backup-logged\.png\.tmp/);
+      restoreS3();
+      restoreS3 = undefined;
+      const allLogs = logs.join("");
+      const backupLine = allLogs.search(/backup of \S*-logged\.png created as \S+-backup-logged\.png\.tmp/);
+      assert.ok(allLogs.includes(marker), "the promotion was not intercepted");
+      assert.ok(backupLine >= 0, "the backup was not logged");
+      assert.ok(backupLine < allLogs.indexOf(marker), "the backup was logged after the promotion");
       // after the commit the backup is removed
       await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("logs the backup of a deleted file before the delete", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "logged-delete.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-logged-delete.png`;
+      const marker = "<<delete of logged-delete.png>>";
+      const logs = await captureServerLogsOrThrow(async () => {
+        restoreS3 = interceptS3(async (command) => {
+          const keys = command.input?.Delete?.Objects?.map((/** @type {any} */ o) => o.Key) ?? [command.input?.Key];
+          if (command.constructor.name.startsWith("DeleteObject") && keys.includes(target)) {
+            process.stdout.write(`${marker}\n`);
+          }
+        });
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 204);
+      });
+      restoreS3();
+      restoreS3 = undefined;
+      const allLogs = logs.join("");
+      const backupLine = allLogs.search(/backup of \S*-logged-delete\.png created as \S+-backup-logged-delete\.png\.tmp/);
+      assert.ok(allLogs.includes(marker), "the delete was not intercepted");
+      assert.ok(backupLine >= 0, "the backup was not logged");
+      assert.ok(backupLine < allLogs.indexOf(marker), "the backup was logged after the delete");
     });
 
     it("a dryRun delete restores the deleted file on S3", async () => {

@@ -654,6 +654,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     sri4node.error(s);
   }
 
+  /**
+   * Logs a backup as soon as it exists, before its target is changed: the random backup name does
+   * not contain the resource key, so after a crash this log line is the only link between them.
+   * @param {string} target
+   * @param {string} backupFileName
+   */
+  function logBackupCreated(target, backupFileName) {
+    // eslint-disable-next-line no-console
+    console.info(
+      `[sri4node-attachments] backup of ${target} created as ${backupFileName}, before ${target} is changed`
+    );
+  }
+
 
   /** @type {S3.S3Client | undefined} one client per plugin instance (created on first use) */
   let awss3client;
@@ -1271,6 +1284,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       backupFileName = getTmpFilename(`backup-${filename}`);
       try {
         await copyFileKeepMetadata(backupFileName, remoteFilename);
+        logBackupCreated(remoteFilename, backupFileName);
       } catch (err) {
         if (!isS3NotFoundError(err)) {
           await deleteFromS3Logged(
@@ -2048,13 +2062,6 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {TPendingS3Change}
    */
   function pendingS3Change(change) {
-    if (change.backupFileName) {
-      // so the previous version can be found by hand when the process stops before finalizing
-      // eslint-disable-next-line no-console
-      console.info(
-        `[sri4node-attachments] ${change.target} changed, its previous version is kept as ${change.backupFileName} until the database transaction has ended`
-      );
-    }
     return {
       onCommit: async () => {
         if (change.backupFileName) {
@@ -2245,6 +2252,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           r.backupFileName = getTmpFilename(`backup-${r.filename}`);
           try {
             await copyFileKeepMetadata(r.backupFileName, r.target);
+            logBackupCreated(r.target, r.backupFileName);
           } catch (err) {
             if (exists === undefined && isS3NotFoundError(err)) {
               // HEAD gave 403 (unknown), but the copy proves the target does not exist
