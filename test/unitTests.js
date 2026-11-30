@@ -93,13 +93,21 @@ describe("finalization of S3 changes after the database transaction", () => {
   const finalizationStateByRouteId = sri4nodeAttachments.__get__("finalizationStateByRouteId");
 
   /** registers pending changes for a fake transaction, returns the fence connection log */
-  function registerPending(tx, changes) {
+  function registerPending(tx, changes, { fenceLost = false, fenceDown = false } = {}) {
     const fenceLog = [];
     const fenceConnection = {
-      any: async (sql) => fenceLog.push(sql),
+      any: async (sql) => {
+        if (fenceDown) {
+          throw new Error("Connection terminated unexpectedly");
+        }
+        fenceLog.push(sql);
+      },
       done: (kill) => fenceLog.push(kill ? "done(kill)" : "done"),
     };
-    pendingS3ChangesByTx.set(tx.ctx, Promise.resolve({ fenceConnection, fenceKeys: new Map(), changes }));
+    pendingS3ChangesByTx.set(
+      tx.ctx,
+      Promise.resolve({ fenceConnection, fenceKeys: new Map(), changes, fenceLost })
+    );
     return fenceLog;
   }
 
@@ -122,7 +130,7 @@ describe("finalization of S3 changes after the database transaction", () => {
     await finalizeTx(tx, "afterRequest");
     assert.deepEqual(log, ["rollback second start", "rollback second end", "rollback first start", "rollback first end"]);
     // the fence is released after the undo
-    assert.deepEqual(fenceLog, ["SELECT pg_advisory_unlock_all()", "done"]);
+    assert.deepEqual(fenceLog, ["SELECT 1", "SELECT pg_advisory_unlock_all()", "done"]);
   });
 
   it("removes the backups after a commit", async () => {
@@ -156,7 +164,48 @@ describe("finalization of S3 changes after the database transaction", () => {
     const tx = { ctx: { finish: new Date(), success: false, result: new Error("connection lost during commit") } };
     registerPending(tx, [recordingChange("a", log)]);
     await finalizeTx(tx, "errorHandler");
-    assert.deepEqual(log, ["unknown a unknown (connection lost during commit)"]);
+    assert.deepEqual(log, [
+      "unknown a the outcome of the database transaction is unknown (connection lost during commit)",
+    ]);
+  });
+
+  it("keeps the backups instead of undoing when the fence connection was lost", async () => {
+    const log = [];
+    const tx = rolledBack();
+    const fenceLog = registerPending(tx, [recordingChange("a", log)], { fenceLost: true });
+    await finalizeTx(tx, "afterRequest");
+    assert.equal(log.length, 1);
+    assert.match(log[0], /^unknown a .*rolled back, but the fence connection was lost/);
+    assert.deepEqual(fenceLog, ["done(kill)"]);
+  });
+
+  it("keeps the backups instead of undoing when the fence connection does not answer", async () => {
+    const log = [];
+    const tx = rolledBack();
+    const fenceLog = registerPending(tx, [recordingChange("a", log)], { fenceDown: true });
+    await finalizeTx(tx, "afterRequest");
+    assert.equal(log.length, 1);
+    assert.match(log[0], /fence connection was lost/);
+    assert.deepEqual(fenceLog, ["done(kill)"]);
+  });
+
+  it("notices the loss of the fence connection (error or end of its client)", async () => {
+    const { EventEmitter } = require("events");
+    const getPendingTx = sri4nodeAttachments.__get__("getPendingTx");
+    for (const event of ["error", "end"]) {
+      const client = new EventEmitter();
+      const fenceConnection = { client, any: async () => {}, done: () => {} };
+      const tx = { ctx: {} };
+      // eslint-disable-next-line no-await-in-loop
+      const pending = await getPendingTx({ fenceDb: { connect: async () => fenceConnection } }, tx);
+      assert.ok(!pending.fenceLost);
+      client.emit(event, new Error("connection lost"));
+      assert.equal(pending.fenceLost, true, `not noticed: ${event}`);
+      pending.stopWatchingFence();
+      assert.equal(client.listenerCount("error") + client.listenerCount("end"), 0);
+      clearInterval(pending.watchdog);
+      pendingS3ChangesByTx.delete(tx.ctx);
+    }
   });
 
   it("finalizes only once (hooks and watchdog)", async () => {

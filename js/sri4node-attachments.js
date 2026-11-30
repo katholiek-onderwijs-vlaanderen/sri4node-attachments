@@ -156,7 +156,7 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  * @typedef { {
  *   onCommit: () => Promise<void>,
  *   onRollback: () => Promise<void>,
- *   onUnknown: (reason: string) => void,
+ *   onUnknown: (situation: string) => void,
  * } } TPendingS3Change
  * @typedef { { fenceDb: any } } TFinalizationState
  * @typedef { {
@@ -165,6 +165,8 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  *   changes: Array<TPendingS3Change>,
  *   finalizing?: Promise<void>,
  *   watchdog?: ReturnType<typeof setInterval>,
+ *   fenceLost?: boolean,
+ *   stopWatchingFence?: () => void,
  * } } TPendingTx
  */
 
@@ -257,6 +259,19 @@ function getPendingTx(state, tx) {
       const fenceConnection = await state.fenceDb.connect();
       /** @type {TPendingTx} */
       const pending = { fenceConnection, fenceKeys: new Map(), changes: [] };
+      // a lost fence connection releases its locks: from then on others can change the files
+      const client = fenceConnection.client;
+      if (client?.on) {
+        const onLost = () => {
+          pending.fenceLost = true;
+        };
+        client.on("error", onLost);
+        client.on("end", onLost);
+        pending.stopWatchingFence = () => {
+          client.removeListener("error", onLost);
+          client.removeListener("end", onLost);
+        };
+      }
       // the hooks finalize; this only catches a transaction that ended without them
       pending.watchdog = setInterval(() => {
         if (rootCtx.finish) {
@@ -324,6 +339,24 @@ function getTxOutcome(ctx, trigger) {
 }
 
 /**
+ * Whether the fence locks were held without interruption: a pg client never reconnects, so a
+ * fence connection that still answers has kept its session (and its session-level locks).
+ * @param {TPendingTx} pending
+ * @returns {Promise<boolean>}
+ */
+async function isFenceIntact(pending) {
+  if (pending.fenceLost) {
+    return false;
+  }
+  try {
+    await pending.fenceConnection.any("SELECT 1");
+  } catch {
+    return false;
+  }
+  return !pending.fenceLost;
+}
+
+/**
  * Finalizes the pending S3 changes of a transaction (see above), once.
  * @param {any} tx the transaction of the request (or a nested one)
  * @param {'errorHandler' | 'afterRequest' | 'watchdog'} trigger
@@ -361,6 +394,13 @@ async function finalizeTxContext(rootCtx, trigger) {
     try {
       if (outcome === "commit") {
         await Promise.all(pending.changes.map((c) => c.onCommit()));
+      } else if (outcome === "rollback" && !(await isFenceIntact(pending))) {
+        // others may have changed the files since: an undo could overwrite their changes
+        pending.changes.forEach((c) =>
+          c.onUnknown(
+            "the database transaction was rolled back, but the fence connection was lost (other requests may have changed the file since)"
+          )
+        );
       } else if (outcome === "rollback") {
         // one at a time in reverse order: the same file can have been changed more than once
         for (const change of [...pending.changes].reverse()) {
@@ -368,11 +408,17 @@ async function finalizeTxContext(rootCtx, trigger) {
           await change.onRollback();
         }
       } else {
-        pending.changes.forEach((c) => c.onUnknown(outcome));
+        pending.changes.forEach((c) =>
+          c.onUnknown(`the outcome of the database transaction is ${outcome}`)
+        );
       }
     } finally {
       pendingS3ChangesByTx.delete(rootCtx);
+      pending.stopWatchingFence?.();
       try {
+        if (pending.fenceLost) {
+          throw new Error("fence connection lost");
+        }
         await pending.fenceConnection.any("SELECT pg_advisory_unlock_all()");
         pending.fenceConnection.done();
       } catch {
@@ -2002,6 +2048,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {TPendingS3Change}
    */
   function pendingS3Change(change) {
+    if (change.backupFileName) {
+      // so the previous version can be found by hand when the process stops before finalizing
+      // eslint-disable-next-line no-console
+      console.info(
+        `[sri4node-attachments] ${change.target} changed, its previous version is kept as ${change.backupFileName} until the database transaction has ended`
+      );
+    }
     return {
       onCommit: async () => {
         if (change.backupFileName) {
@@ -2012,9 +2065,9 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         }
       },
       onRollback: () => undoS3Change(change),
-      onUnknown: (reason) =>
+      onUnknown: (situation) =>
         error({
-          msg: `[finalize] the outcome of the database transaction is ${reason}: ${change.target} is left as is${
+          msg: `[finalize] ${situation}: ${change.target} is left as is${
             change.backupFileName
               ? `, the previous version is kept as ${change.backupFileName}`
               : ""

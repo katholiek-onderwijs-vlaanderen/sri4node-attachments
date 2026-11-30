@@ -1927,6 +1927,27 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-dry.png`]);
     });
 
+    it("logs the backup of an overwritten file when it is made (recoverable by hand after a crash)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "logged.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      const logs = await captureServerLogsOrThrow(async () => {
+        await uploadFilesAndCheck(httpClient, [
+          { remotefileName: "logged.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+        ]);
+      });
+      const line = logs.join("").split("\n").find((l) => l.includes(`${resourceKey}-logged.png changed`));
+      assert.ok(line, "the backup was not logged");
+      assert.match(line, /previous version is kept as \S+-backup-logged\.png\.tmp/);
+      // after the commit the backup is removed
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
     it("a dryRun delete restores the deleted file on S3", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();

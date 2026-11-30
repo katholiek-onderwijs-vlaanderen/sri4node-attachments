@@ -8,6 +8,7 @@
 - requires sri4node >= v2.3.50 and sri4node-security-api >= v2.3.13 (see README)
 - S3 changes are undone when the database transaction is rolled back after the handler (dryRun, client abort, failing batch), and the files stay locked until that is done: add `attachments.plugin` to `sriConfig.plugins` (see README)
 - a client abort during a download results in a 499 (debug logging only) instead of a 500 error, S3 read errors during a download are still reported as 500
+- every backup of an overwritten or deleted file is logged when it is made (recoverable by hand after a crash), and after a lost fence connection a rollback keeps the backups instead of undoing (see README for the known residual risks)
 - removed unused @aws-sdk/s3-presigned-post dependency
 - removed obsolete and unused customRouteForPreSignedUpload function
 - fixed ambiguous customRouteForDownload url pattern, side effect is that uuid-like names (36 hex/dash characters, any case, since Express routing is case-insensitive) are no longer downloadable by name
