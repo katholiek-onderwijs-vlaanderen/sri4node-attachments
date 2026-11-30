@@ -829,6 +829,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * And it can also throw an SriError, both when something is not right with the data, but also
    * when the security check fails.
    *
+   * The caller must hold the locks on both the sources and the destinations before calling this
+   * (see getS3FileNamesReadOrWrittenByBodies and lockS3Objects), otherwise a source could be read
+   * while another request has temporarily promoted content to it that is rolled back later.
+   *
    * @param {IDatabase} tx
    * @param {TSriRequest} sriRequest
    * @param {Array<TBodyForFileCopy>} toCopy
@@ -1434,6 +1438,33 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
+   * Returns the S3 objects an upload or copy request reads or writes, based on its (safe) body:
+   * the sources of the copies (fileHref) and the destinations of all uploaded or copied files.
+   * Locking these (see lockS3Objects) before any source is read prevents a copy from publishing
+   * content another request promoted temporarily and rolls back afterwards.
+   * The destination names must match getS3FileNameByMultiPartBody of the generated fileObj.
+   *
+   * @param {Array<TMultiPartSingleBodyForFileUploads & Partial<TBodyForFileCopy>>} bodies
+   * @returns {string[]}
+   */
+  function getS3FileNamesReadOrWrittenByBodies(bodies) {
+    return bodies.flatMap((body) => {
+      if (body.fileHref) {
+        const filename =
+          body.file !== undefined ? body.file : body.fileHref.split("/").pop();
+        return [
+          getS3FileNameByHref(body.fileHref),
+          `${hrefToKey(body.resource.href)}-${filename}`,
+        ];
+      }
+      if (body.file) {
+        return [`${hrefToKey(body.resource.href)}-${body.file}`];
+      }
+      return [];
+    });
+  }
+
+  /**
    * @typedef {{
    *   target: string,
    *   tmpFileName: string,
@@ -1726,6 +1757,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
             (e) => !e.file && !e.fileHref
           );
 
+          // lock the sources and destinations (in one sorted acquisition) before reading any
+          // source, so the copies, the existence check and the rename are not interleaved with
+          // other requests writing the same files
+          await lockS3Objects(
+            tx,
+            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray)
+          );
+
           // copy attachments in case there are fileHrefs in the multipart
           copiedAttachmentsWithFileObj = await copyAttachments(
             tx,
@@ -1757,12 +1796,6 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
             ...attachmentsWithoutFileOrCopy,
           ];
 
-          // lock first, so the existence check and the rename are not interleaved with
-          // other requests writing the same files
-          await lockS3Objects(
-            tx,
-            allAttachmentsWithFileObj.map(getS3FileNameByMultiPartBody)
-          );
           await checkAttachmentsFileExistence(
             allAttachmentsWithFileObj,
             sriRequest
@@ -1859,6 +1892,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
               bodyJsonArray
             );
 
+          // lock the sources and destinations (in one sorted acquisition) before reading any
+          // source, so the copies, the existence check and the rename are not interleaved with
+          // other requests writing the same files
+          await lockS3Objects(
+            tx,
+            getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray)
+          );
+
           copiedAttachmentsWithFileObj = await copyAttachments(
             tx,
             sriRequest,
@@ -1866,12 +1907,6 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
             getResourceForCopy
           );
 
-          // lock first, so the existence check and the rename are not interleaved with
-          // other requests writing the same files
-          await lockS3Objects(
-            tx,
-            copiedAttachmentsWithFileObj.map(getS3FileNameByMultiPartBody)
-          );
           await checkAttachmentsFileExistence(
             copiedAttachmentsWithFileObj,
             sriRequest

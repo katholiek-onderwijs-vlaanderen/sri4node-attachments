@@ -1528,6 +1528,63 @@ exports = module.exports = function (httpClient, type) {
       await assertNoNewTmpFiles(tmpBefore);
     });
 
+    it("a concurrent copy does not publish content that is rolled back afterwards", async () => {
+      const sourceHref = await createParty();
+      const sourceKey = sourceHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "src.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref: sourceHref },
+      ]);
+      const targetHref = await createParty();
+      const targetKey = targetHref.split("/").pop();
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // request A: overwrites src.png, but the rename of other.png fails after a delay
+      let failed = false;
+      restoreS3 = interceptS3(async (command) => {
+        const isRename =
+          command.constructor.name === "CopyObjectCommand" &&
+          String(command.input?.CopySource ?? "").endsWith(".tmp") &&
+          !String(commandKey(command)).endsWith(".tmp");
+        if (isRename && String(commandKey(command)).endsWith("-other.png") && !failed) {
+          failed = true;
+          await new Promise((r) => setTimeout(r, 1000));
+          throw new Error("injected rename failure");
+        }
+      });
+      const requestA = (async () => {
+        const res = await doPutFiles(httpClient, type, [
+          { remotefileName: "src.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref: sourceHref },
+          { remotefileName: "other.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+        ]);
+        if (res.status >= 400) throw new Error(`status ${res.status}`);
+      })();
+      requestA.catch(() => {});
+
+      // request C: copies src.png while A has promoted its content temporarily
+      // (separate client, otherwise C waits for A)
+      await new Promise((r) => setTimeout(r, 400));
+      const otherHttpClient = require("./httpClient.js").httpClientFactory("http://localhost:5000");
+      const responseC = await otherHttpClient.post({
+        path: `${type}/attachments/copy`,
+        body: createUploadBody([
+          { attachmentKey: uuidv4(), resourceHref: targetHref, urlToCopy: `${sourceHref}/attachments/src.png` },
+        ]),
+      });
+      assert.equal(responseC.status, 200);
+      await assert.rejects(requestA);
+      assert.ok(failed, "injected failure was never triggered");
+
+      restoreS3();
+      restoreS3 = undefined;
+      // A was rolled back, so C must have copied the original content
+      const downloaded = await doGetStream(httpClient, `${targetHref}/attachments/src.png`);
+      await checkStreamEqual(downloaded, fs.createReadStream("test/images/orange-boy-icon.png"));
+      assert.deepEqual(await listObjectsWithPrefix(sourceKey), [`${sourceKey}-src.png`]);
+      assert.deepEqual(await listObjectsWithPrefix(targetKey), [`${targetKey}-src.png`]);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
     it("a failing copy removes the tmp copies that succeeded", async () => {
       const sourceHref = await createParty();
       await uploadFilesAndCheck(httpClient, [
