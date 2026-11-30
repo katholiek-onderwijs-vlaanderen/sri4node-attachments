@@ -642,30 +642,43 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
-   * Checks if a file exists on S3. Unlike getFileMeta, errors other than 'not found' are thrown.
+   * Is this an S3 error that proves the object does not exist?
+   * @param {any} err
+   * @returns {boolean}
+   */
+  function isS3NotFoundError(err) {
+    return (
+      err?.$metadata?.httpStatusCode === 404 ||
+      err?.name === "NotFound" ||
+      err?.name === "NoSuchKey" ||
+      err?.Code === "NoSuchKey"
+    );
+  }
+
+  /**
+   * Checks if a file exists on S3. Unlike getFileMeta, unexpected errors are thrown.
    *
-   * Without the s3:ListBucket permission S3 answers a HEAD of a missing object with 403 instead
-   * of 404, so a 403 is treated as 'not found' as well. This is safe for the objects of this
-   * plugin: a HEAD of an existing object only needs s3:GetObject, which the plugin needs anyway
-   * (downloads, copies, backups), so an existing object never gives a 403. getFileMeta (used by
-   * the existence check of the upload) already treated a 403 as 'not found'.
+   * A 403 does not tell whether the object exists: without the s3:ListBucket permission S3
+   * answers a HEAD of a missing object with 403 instead of 404, but an existing object that
+   * denies s3:GetObject gives 403 as well. Then undefined (unknown) is returned and the caller
+   * must establish existence otherwise.
    *
    * @param {string} s3filename
-   * @returns {Promise<boolean>}
+   * @returns {Promise<boolean | undefined>} true: exists, false: does not exist, undefined: unknown
    */
   async function existsOnS3(s3filename) {
     try {
       await headFromS3(s3filename);
       return true;
     } catch (err) {
-      const status = err?.$metadata?.httpStatusCode;
+      if (isS3NotFoundError(err)) {
+        return false;
+      }
       if (
-        status === 404 ||
-        status === 403 ||
-        err?.name === "NotFound" ||
+        err?.$metadata?.httpStatusCode === 403 ||
         err?.name === "Forbidden"
       ) {
-        return false;
+        return undefined;
       }
       throw err;
     }
@@ -1559,15 +1572,29 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     }));
 
     try {
-      // 1. back up existing files that will be overwritten, so they can be restored on failure
+      // 1. back up existing files that will be overwritten, so they can be restored on failure.
+      //    A target is only overwritten when it is known not to exist or has a confirmed backup:
+      //    otherwise a rollback would remove it as a new file and the original would be lost.
       await settleAllOrThrow(
         renames.map(async (r) => {
-          if (await existsOnS3(r.target)) {
-            r.existed = true;
-            r.backupFileName = getTmpFilename(`backup-${r.filename}`);
-            await copyFileKeepMetadata(r.backupFileName, r.target);
-            r.backupConfirmed = true;
+          const exists = await existsOnS3(r.target);
+          if (exists === false) {
+            return;
           }
+          r.backupFileName = getTmpFilename(`backup-${r.filename}`);
+          try {
+            await copyFileKeepMetadata(r.backupFileName, r.target);
+          } catch (err) {
+            if (exists === undefined && isS3NotFoundError(err)) {
+              // HEAD gave 403 (unknown), but the copy proves the target does not exist
+              r.backupFileName = undefined;
+              return;
+            }
+            // e.g. a 403: existence is unknown or there is no backup, so do not overwrite
+            throw err;
+          }
+          r.existed = true;
+          r.backupConfirmed = true;
         })
       );
       // 2. copy the tmp files to their real names (tmp files are kept until all succeeded)

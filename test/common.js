@@ -684,8 +684,21 @@ function interceptS3(interceptor, transformResponse = (_command, response) => re
 }
 
 /**
+ * Creates an error like the one the S3 client throws for a 403 answer.
+ * @param {string} [name]
+ */
+function s3ForbiddenError(name = "Forbidden") {
+  return Object.assign(new Error(name), {
+    name,
+    $fault: "client",
+    $metadata: { httpStatusCode: 403 },
+  });
+}
+
+/**
  * Temporarily emulates S3 credentials without the s3:ListBucket permission: S3 then answers a
- * HEAD of a missing object with 403 instead of 404. Returns a restore function.
+ * HEAD of a missing object with 403 instead of 404. Only the HEAD is changed: a copy of a missing
+ * source keeps its 404 (NoSuchKey). Returns a restore function.
  */
 function emulateMissingListBucketPermission() {
   const originalSend = S3.S3Client.prototype.send;
@@ -694,11 +707,7 @@ function emulateMissingListBucketPermission() {
       return await originalSend.call(this, command, ...rest);
     } catch (err) {
       if (command.constructor.name === "HeadObjectCommand" && err?.$metadata?.httpStatusCode === 404) {
-        throw Object.assign(new Error("Forbidden"), {
-          name: "Forbidden",
-          $fault: "client",
-          $metadata: { ...err.$metadata, httpStatusCode: 403 },
-        });
+        throw s3ForbiddenError();
       }
       throw err;
     }
@@ -827,6 +836,7 @@ exports = module.exports = {
   getTestBucketObject,
   interceptS3,
   emulateMissingListBucketPermission,
+  s3ForbiddenError,
   commandKey,
   listObjectsWithPrefix,
   sendPartialMultipartAndAbort,

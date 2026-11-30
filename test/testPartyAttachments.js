@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const { Readable } = require("stream");
 const { beforeEach } = require("mocha");
@@ -1827,6 +1827,47 @@ exports = module.exports = function (httpClient, type) {
       await checkStreamEqual(downloaded, fs.createReadStream("test/images/avatar-black.png"));
       assert.deepEqual(await listObjectsWithPrefix(resourceKey), [`${resourceKey}-nolist.png`]);
       assert.deepEqual(await listObjectsWithPrefix(targetKey), [`${targetKey}-nolist.png`]);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("an existing file whose existence cannot be determined (403) is not overwritten", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "denied.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref },
+      ]);
+      const deniedS3Key = `${resourceKey}-denied.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // the existing object denies HEAD and GetObject (so also a copy from it) with 403, while
+      // writes and deletes are allowed: a 403 must not be taken for 'does not exist'
+      let denied = false;
+      restoreS3 = interceptS3((command) => {
+        const name = command.constructor.name;
+        const deniedHead = name === "HeadObjectCommand" && commandKey(command) === deniedS3Key;
+        const deniedCopySource =
+          name === "CopyObjectCommand" && String(command.input?.CopySource ?? "").endsWith(`/${deniedS3Key}`);
+        if (deniedHead || deniedCopySource) {
+          denied = true;
+          throw s3ForbiddenError(deniedHead ? "Forbidden" : "AccessDenied");
+        }
+      });
+
+      await assert.rejects(async () => {
+        const res = await doPutFiles(httpClient, type, [
+          { remotefileName: "denied.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref },
+          { remotefileName: "sibling.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+        ]);
+        if (res.status >= 400) throw new Error(`status ${res.status}`);
+      });
+      assert.ok(denied, "the emulated 403 was never triggered");
+
+      restoreS3();
+      restoreS3 = undefined;
+      // the original is untouched and the sibling was not left behind
+      assert.deepEqual(await getTestBucketObject(deniedS3Key), fs.readFileSync("test/images/orange-boy-icon.png"));
+      assert.deepEqual(await listObjectsWithPrefix(resourceKey), [deniedS3Key]);
       await assertNoNewTmpFiles(tmpBefore);
     });
 
