@@ -1621,6 +1621,44 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await listObjectsWithPrefix(targetHref.split("/").pop()), []);
     });
 
+    it("a copy that succeeded on S3 but reported an error leaves no tmp file", async () => {
+      const sourceHref = await createParty();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "src1.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: uuidv4(), resourceHref: sourceHref },
+      ]);
+      const targetHref = await createParty();
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // the copy to the tmp file is executed by S3, but the client gets an error
+      // (e.g. a timeout after S3 did the copy)
+      let failed = false;
+      restoreS3 = interceptS3(
+        () => {},
+        (command, response) => {
+          const key = String(commandKey(command));
+          if (command.constructor.name === "CopyObjectCommand" && key.endsWith("-src1.png.tmp") && !failed) {
+            failed = true;
+            throw new Error("injected error after the copy succeeded");
+          }
+          return response;
+        }
+      );
+
+      const res = await httpClient.post({
+        path: `${type}/attachments/copy`,
+        body: createUploadBody([
+          { attachmentKey: uuidv4(), resourceHref: targetHref, urlToCopy: `${sourceHref}/attachments/src1.png` },
+        ]),
+      });
+      assert.ok(failed, "injected failure was never triggered");
+      assert.equal(res.status, 500);
+
+      restoreS3();
+      restoreS3 = undefined;
+      await assertNoNewTmpFiles(tmpBefore);
+      assert.deepEqual(await listObjectsWithPrefix(targetHref.split("/").pop()), []);
+    });
+
     it("upload + copy in one request where the last one fails leaves no tmp files", async () => {
       const body = { type: "person", name: "test user", status: "active" };
       const [resourceKey, key1, key2, key3, key4] = Array.from({ length: 5 }, () => uuidv4());

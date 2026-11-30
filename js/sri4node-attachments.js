@@ -917,10 +917,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     const copyResults = await Promise.allSettled(copyPromises);
     const failedCopy = copyResults.find((r) => r.status === "rejected");
     if (failedCopy) {
-      // remove the tmp copies that did succeed, nobody else knows about them
-      const copiedTmpFiles = toCopyWithFileObjFiltered
-        .filter((_body, index) => copyResults[index].status === "fulfilled")
-        .map((body) => body.fileObj.tmpFileName);
+      // remove all attempted tmp copies, nobody else knows about them: also the rejected ones,
+      // a copy can have been executed by S3 while its response failed (e.g. a timeout).
+      // The tmp names are unique for this request and deleting a nonexistent key is safe.
+      const copiedTmpFiles = toCopyWithFileObjFiltered.map(
+        (body) => body.fileObj.tmpFileName
+      );
       await deleteFromS3Logged(copiedTmpFiles, "[copyAttachments] cleanup of tmp copies failed");
       throw /** @type {PromiseRejectedResult} */ (failedCopy).reason;
     }
