@@ -2409,6 +2409,73 @@ exports = module.exports = function (httpClient, type) {
       assert.ok(!allLogs.includes(`${target} was changed by someone else`), "a concurrent change is blamed");
     });
 
+    it("a delete of a file that is not readable (403 on HEAD and GET) still deletes it", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "unreadable.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-unreadable.png`;
+      restoreS3 = interceptS3(async (command) => {
+        const name = command.constructor.name;
+        if ((name === "HeadObjectCommand" || name === "GetObjectCommand") && commandKey(command) === target) {
+          throw s3ForbiddenError(name === "HeadObjectCommand" ? "Forbidden" : "AccessDenied");
+        }
+      });
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.equal(res.status, 204);
+      assert.deepEqual(await listObjectsWithPrefix(target), [], "the file was left behind");
+    });
+
+    it("a promotion with an unknown outcome is undone also when the HEAD is forbidden", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-nolist-timeout.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+      // the HEAD of the target is forbidden; the promotion of the new file is executed, but its
+      // response is lost
+      let failed = false;
+      const restoreIntercept = interceptS3(
+        async (command) => {
+          if (command.constructor.name === "HeadObjectCommand" && commandKey(command) === target) {
+            throw s3ForbiddenError();
+          }
+        },
+        (command, response) => {
+          if (
+            command.constructor.name === "CopyObjectCommand" &&
+            commandKey(command) === target &&
+            String(command.input.CopySource).endsWith("-nolist-timeout.png.tmp") &&
+            !failed
+          ) {
+            failed = true;
+            throw new Error("injected timeout after the promotion was executed");
+          }
+          return response;
+        }
+      );
+      try {
+        await captureServerLogsOrThrow(() =>
+          expectRequestError(
+            () =>
+              doPutFiles(httpClient, type, [
+                { remotefileName: "nolist-timeout.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+              ]),
+            500,
+            "internal.server.error"
+          )
+        );
+      } finally {
+        restoreIntercept();
+      }
+      assert.ok(failed, "the promotion was not intercepted");
+      assert.deepEqual(await listObjectsWithPrefix(target), [], "the promoted new file was not removed");
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
     for (const existing of [false, true]) {
       it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {
         const resourceHref = await createParty();

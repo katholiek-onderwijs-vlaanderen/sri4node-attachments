@@ -170,7 +170,12 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  *   watchdog?: ReturnType<typeof setInterval>,
  *   fenceLost?: boolean,
  *   stopWatchingFence?: () => void,
+ *   active?: number,
+ *   whenIdle?: Array<() => void>,
+ *   closed?: boolean,
  * } } TPendingTx
+ *  active: the number of requests of the transaction that are working on S3 (between
+ *  lockS3Objects and its unlock); closed: finalization started, no request can start anymore
  */
 
 /** @type {Map<string, TFinalizationState>} finalization state of the configuration of a route */
@@ -296,6 +301,55 @@ function getPendingTx(state, tx) {
 }
 
 /**
+ * Marks a request of the transaction as working on S3, until the returned function is called.
+ * Refused once the finalization started: its S3 changes could not be finalized anymore.
+ * @param {TPendingTx} pending
+ * @returns {() => void}
+ */
+function enterS3Work(pending) {
+  if (pending.closed) {
+    throw new Error(
+      "[sri4node-attachments] the S3 changes of this database transaction are already being finalized"
+    );
+  }
+  pending.active = (pending.active ?? 0) + 1;
+  let left = false;
+  return () => {
+    if (left) {
+      return;
+    }
+    left = true;
+    pending.active = /** @type {number} */ (pending.active) - 1;
+    if (pending.active === 0) {
+      (pending.whenIdle ?? []).splice(0).forEach((resolve) => resolve());
+    }
+  };
+}
+
+/**
+ * Waits until no request of the transaction is working on S3 anymore (see enterS3Work), so all
+ * of their changes are registered before they are finalized.
+ * @param {TPendingTx} pending
+ */
+async function waitUntilIdle(pending) {
+  if (!pending.active) {
+    return;
+  }
+  await new Promise((resolve) => {
+    pending.whenIdle = [...(pending.whenIdle ?? []), resolve];
+  });
+}
+
+/**
+ * Registers a pending S3 change of a transaction (see enterS3Work: only while working on S3).
+ * @param {TPendingTx} pending
+ * @param {TPendingS3Change} change
+ */
+function registerS3Change(pending, change) {
+  pending.changes.push(change);
+}
+
+/**
  * Takes the fence locks of the keys (see above), held until the S3 changes are finalized.
  * @param {TPendingTx} pending
  * @param {string[]} keys
@@ -398,6 +452,10 @@ async function finalizeTxContext(rootCtx, trigger) {
   }
   pending.finalizing = (async () => {
     clearInterval(pending.watchdog);
+    // e.g. the errorHandler of one request of a batch, while another one (same transaction) is
+    // still promoting: its changes must be registered before they are taken
+    pending.closed = true;
+    await waitUntilIdle(pending);
     try {
       if (outcome === "commit") {
         await Promise.all(pending.changes.map((c) => c.onCommit()));
@@ -557,6 +615,9 @@ function getSafeFilename(filename) {
     throw error;
   }
 }
+
+/** the state of an S3 object that HEAD and GET answer with 403: missing or not readable */
+const FORBIDDEN = Symbol("forbidden");
 
 /** the HTTP headers of the write conditions (see conditionalWrites), by input member */
 const CONDITIONAL_HEADERS = /** @type {const} */ ({
@@ -1403,23 +1464,20 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       });
     };
 
-    // the delete is conditional on this ETag: a delete that reports an error (e.g. a timeout) and
-    // is executed by S3 later then can not remove newer content of another request
-    /** @type {string | null | undefined} */
-    let etag;
-    if (fullPluginConfig.conditionalWrites) {
-      // a 403 (without s3:ListBucket) is resolved by a probe copy, see getEtagOrNull
-      etag = await getEtagOrNull(remoteFilename);
-      if (etag === undefined) {
-        // an unconditional delete could remove a file someone else created in the meantime
-        throw deleteFailed(new Error(`the state of ${remoteFilename} on S3 is unknown`));
-      }
+    // the state of the file (a 403 on the HEAD, without s3:ListBucket, is resolved by a GET, see
+    // getEtagState). The delete is conditional on its ETag: a delete that reports an error (e.g. a
+    // timeout) and is executed by S3 later then can not remove newer content of another request.
+    let state = await getEtagState(remoteFilename);
+    if (state === undefined && fullPluginConfig.conditionalWrites) {
+      // an unconditional delete could remove a file someone else created in the meantime
+      throw deleteFailed(new Error(`the state of ${remoteFilename} on S3 is unknown`));
     }
     /** @type {string | undefined} */
     let backupFileName;
     /** @type {TS3Change | undefined} */
     let change;
-    if (pendingTx && etag !== null) {
+    // FORBIDDEN (missing, or not readable): it can not be backed up, see below
+    if (pendingTx && state !== null && state !== FORBIDDEN) {
       backupFileName = getTmpFilename(`backup-${filename}`);
       try {
         await copyFileKeepMetadata(backupFileName, remoteFilename);
@@ -1435,7 +1493,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         // gone in the meantime: nothing to delete (a delete could remove a file someone else
         // created right after)
         backupFileName = undefined;
-        etag = null;
+        state = null;
       }
       if (backupFileName) {
         // registered before the delete as uncertain: a delete that reports an error (e.g. a
@@ -1443,20 +1501,26 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         change = {
           target: remoteFilename,
           backupFileName,
-          originalEtag: etag ?? undefined,
+          originalEtag: typeof state === "string" ? state : undefined,
           expectedEtag: null,
           uncertain: true,
         };
-        pendingTx.changes.push(pendingS3Change(change));
+        registerS3Change(pendingTx, pendingS3Change(change));
       }
     }
 
     debug(`Deleting file ${remoteFilename}`);
     try {
-      if (etag) {
-        await deleteFromS3IfMatch(remoteFilename, etag);
-      } else if (etag === undefined) {
-        // conditional writes disabled
+      if (typeof state === "string") {
+        await deleteFromS3IfMatch(remoteFilename, state);
+      } else if (state !== null) {
+        // FORBIDDEN: most likely missing (without s3:ListBucket), but it may exist and not be
+        // readable; deleted anyway (no-op when missing) so it is not left behind. It has no
+        // backup, so a rollback can not restore it.
+        // undefined: conditional writes are disabled
+        if (state === FORBIDDEN) {
+          debug(`[handleFileDelete] ${remoteFilename} is missing or not readable: deleted without backup`);
+        }
         await deleteFromS3([remoteFilename], { throwOnErrors: true });
       }
       // null: known to be absent, nothing to delete (a delete could remove a file someone else
@@ -2149,12 +2213,25 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     }
     // the fence connection is taken before any lock (see attachmentsPlugin)
     const pending = state ? await getPendingTx(state, tx) : undefined;
-    await lockKeysInTx(tx, keys);
-    if (pending) {
-      await lockFence(pending, keys);
+    // until unlock: the finalization of the transaction waits for the changes of this request
+    const leave = pending ? enterS3Work(pending) : () => {};
+    try {
+      await lockKeysInTx(tx, keys);
+      if (pending) {
+        await lockFence(pending, keys);
+      }
+      const release = await lockKeysInProcess(tx, keys);
+      return {
+        pendingTx: pending,
+        unlock: () => {
+          release();
+          leave();
+        },
+      };
+    } catch (err) {
+      leave();
+      throw err;
     }
-    const unlock = await lockKeysInProcess(tx, keys);
-    return { pendingTx: pending, unlock };
   }
 
   /**
@@ -2171,6 +2248,18 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {Promise<string | null | undefined>}
    */
   async function getEtagOrNull(s3filename) {
+    const state = await getEtagState(s3filename);
+    // a FORBIDDEN object is absent or not readable: either way there is nothing to compare with
+    return state === FORBIDDEN ? null : state;
+  }
+
+  /**
+   * Like getEtagOrNull, but tells apart a file that HEAD and GET both answer with 403 (FORBIDDEN):
+   * it is missing (without s3:ListBucket S3 answers 403 for a missing object) or not readable.
+   * @param {string} s3filename
+   * @returns {Promise<string | null | undefined | typeof FORBIDDEN>}
+   */
+  async function getEtagState(s3filename) {
     try {
       return (await headFromS3(s3filename)).ETag;
     } catch (err) {
@@ -2188,12 +2277,11 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   /**
    * Returns the ETag of an object by a GET of its first byte, used when its HEAD is forbidden.
    * Without s3:ListBucket, S3 answers 403 for a missing object (to a HEAD, a GET and the source of
-   * a copy alike), so a 403 is taken as absent: the object is missing, or the app can not read it
-   * (then it can not back it up either). That is safe for the callers: with conditionalWrites a
-   * new file is only created when absent (If-None-Match: *), and an undo is conditional as well.
+   * a copy alike), so a 403 means: missing, or not readable for the app (FORBIDDEN, see
+   * getEtagState).
    * @param {string} s3filename
-   * @returns {Promise<string | null | undefined>} the ETag, null: absent (or not readable),
-   *   undefined: unknown
+   * @returns {Promise<string | null | undefined | typeof FORBIDDEN>} the ETag, null: absent,
+   *   FORBIDDEN: absent or not readable, undefined: unknown
    */
   async function getEtagByGet(s3filename) {
     const awss3 = getAWSS3Client();
@@ -2215,13 +2303,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         throw err;
       }
     } catch (err) {
-      if (
-        isS3NotFoundError(err) ||
-        err?.$metadata?.httpStatusCode === 403 ||
-        err?.name === "AccessDenied"
-      ) {
-        debug(`[getEtagByGet] ${s3filename} is absent (or not readable): ${err?.name}`);
+      if (isS3NotFoundError(err)) {
         return null;
+      }
+      if (err?.$metadata?.httpStatusCode === 403 || err?.name === "AccessDenied") {
+        debug(`[getEtagByGet] ${s3filename} is absent or not readable: ${err?.name}`);
+        return FORBIDDEN;
       }
       debug(`[getEtagByGet] the ETag of ${s3filename} is unknown: ${err?.name}`);
       return undefined;
@@ -2457,8 +2544,16 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       //    otherwise a rollback would remove it as a new file and the original would be lost.
       await settleAllOrThrow(
         renames.map(async (r) => {
-          // a 403 on the HEAD (without s3:ListBucket) is resolved by a GET, see getEtagOrNull
-          const etag = await getEtagOrNull(r.target);
+          // a 403 on the HEAD (without s3:ListBucket) is resolved by a GET, see getEtagState
+          const state = await getEtagState(r.target);
+          if (state === FORBIDDEN && !fullPluginConfig.conditionalWrites) {
+            // missing or not readable: only If-None-Match: * makes it safe to take it as new,
+            // otherwise a file that can not be backed up could be overwritten
+            throw new Error(
+              `[renameAttachmentsToRealNames] ${r.target} is missing or not readable (403): it is not overwritten without conditionalWrites`
+            );
+          }
+          const etag = state === FORBIDDEN ? null : state;
           if (etag === null) {
             // new (the promotion is conditional on that, If-None-Match: *)
             return;
@@ -2547,8 +2642,9 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     //    transaction is committed (or used to undo the promotion when it is rolled back), unless
     //    the hooks for that are not installed.
     if (pendingTx) {
-      pendingTx.changes.push(
-        ...renames.map((r) =>
+      renames.forEach((r) =>
+        registerS3Change(
+          pendingTx,
           pendingS3Change({
             target: r.target,
             backupFileName: r.backupFileName,
@@ -2604,13 +2700,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
      * @param {string} s3filename
      * @returns {Promise<string | null | undefined>} see headEtag, undefined on any error
      */
-    const headEtagOrUnknown = async (s3filename) => {
-      try {
-        return await headEtag(s3filename);
-      } catch {
-        return undefined;
-      }
-    };
+    // also when the HEAD is forbidden (see getEtagOrNull, which does not throw)
+    const headEtagOrUnknown = (s3filename) => getEtagOrNull(s3filename);
     // before the sources are removed (see above)
     const withoutResult = attempted.filter((r) => !r.etag);
     const sourceEtags = new Map(

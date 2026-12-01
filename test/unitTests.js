@@ -242,6 +242,25 @@ describe("finalization of S3 changes after the database transaction", () => {
     assert.deepEqual(log, ["rollback a start", "rollback a end"]);
   });
 
+  it("waits for requests of the transaction that are still working on S3 before finalizing", async () => {
+    const enterS3Work = sri4nodeAttachments.__get__("enterS3Work");
+    const registerS3Change = sri4nodeAttachments.__get__("registerS3Change");
+    const log = [];
+    // the errorHandler of request A fires while request B (same transaction) is still promoting
+    const tx = { ctx: {} };
+    registerPending(tx, [recordingChange("a", log)]);
+    const pending = await pendingS3ChangesByTx.get(tx.ctx);
+    const leaveB = enterS3Work(pending);
+    const finalized = finalizeTx(tx, "errorHandler");
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(log, [], "finalized while a request was still working on S3");
+    assert.throws(() => enterS3Work(pending), /already being finalized/, "a new request could still start");
+    registerS3Change(pending, recordingChange("b", log));
+    leaveB();
+    await finalized;
+    assert.deepEqual(log, ["rollback b start", "rollback b end", "rollback a start", "rollback a end"]);
+  });
+
   it("refuses a transaction without pg-promise context, without taking a fence connection", async () => {
     const getPendingTx = sri4nodeAttachments.__get__("getPendingTx");
     let connected = false;
@@ -423,6 +442,59 @@ describe("delete with conditionalWrites disabled (DeleteObjects reports errors p
       assert.ok(sent.includes("DeleteObjectsCommand"));
     } finally {
       S3.S3Client.prototype.send = originalSend;
+    }
+  });
+});
+
+describe("delete without s3:ListBucket, conditionalWrites disabled, plugin installed", () => {
+  const S3 = require("@aws-sdk/client-s3");
+  const attachmentsPlugin = sri4nodeAttachments.__get__("attachmentsPlugin");
+  const finalizeTx = sri4nodeAttachments.__get__("finalizeTx");
+  class SriError extends Error {
+    constructor(obj) {
+      super(obj?.errors?.[0]?.code);
+      Object.assign(this, obj);
+    }
+  }
+  const fakeSri4node = { debug: () => {}, error: () => {}, errorToLogObject: (e) => ({ message: e?.message }) };
+  const forbidden = () =>
+    Object.assign(new Error("AccessDenied"), { name: "AccessDenied", $fault: "client", $metadata: { httpStatusCode: 403 } });
+
+  it("deletes a file that is already missing (403 on HEAD, GET and copy) without failing", async () => {
+    const originalSend = S3.S3Client.prototype.send;
+    const sent = [];
+    S3.S3Client.prototype.send = async function (command) {
+      const name = command.constructor.name;
+      sent.push(name);
+      if (name === "HeadBucketCommand") return {};
+      if (name === "DeleteObjectsCommand") return { Deleted: command.input.Delete.Objects };
+      // without s3:ListBucket a missing object answers 403
+      throw forbidden();
+    };
+    const config = { resources: [] };
+    const tx = { ctx: {}, any: async () => [] };
+    try {
+      const utils = await sri4nodeAttachments.sri4nodeAttachmentUtilsFactory(
+        { s3bucket: "bucket", s3key: "k", s3secret: "s", endpoint: "http://localhost:1", conditionalWrites: false },
+        fakeSri4node
+      );
+      const route = utils.customRouteForDelete(async () => "gone.png", async () => {});
+      config.resources.push({ customRoutes: [route] });
+      const fenceConnection = { any: async () => [], done: () => {} };
+      attachmentsPlugin.install(config, {
+        $cn: { host: "fake" },
+        $config: { pgp: () => ({ connect: async () => fenceConnection, $pool: { end: async () => {} } }) },
+      });
+      const sriRequest = { params: { key: "res1", attachmentKey: "k1" }, SriError };
+      const res = await route.handler(tx, sriRequest, {}, {});
+      assert.equal(res.status, 204);
+      assert.ok(sent.includes("DeleteObjectsCommand"), "no delete was sent");
+      assert.ok(!sent.includes("CopyObjectCommand"), "a backup of a missing file was attempted");
+    } finally {
+      S3.S3Client.prototype.send = originalSend;
+      Object.assign(tx.ctx, { finish: new Date(), success: true });
+      await finalizeTx(tx, "afterRequest");
+      await attachmentsPlugin.close(config);
     }
   });
 });
