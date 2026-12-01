@@ -2209,6 +2209,12 @@ exports = module.exports = function (httpClient, type) {
         const foreign = fs.readFileSync("test/images/avatar-blue.png");
 
         let promoted = false;
+        // the copy of a multipart object has another ETag than the object: the backup must not
+        // be used as the condition of the promotion
+        const copyResultOfMultipart = (command, response) =>
+          command.constructor.name === "CopyObjectCommand" && String(command.input.CopySource).endsWith(`/${target}`)
+            ? { ...response, CopyObjectResult: { ...response.CopyObjectResult, ETag: '"0123456789abcdef0123456789abcdef-2"' } }
+            : response;
         restoreS3 = interceptS3(async (command) => {
           const name = command.constructor.name;
           if (name === "HeadObjectCommand" && commandKey(command) === target) {
@@ -2227,7 +2233,7 @@ exports = module.exports = function (httpClient, type) {
               await putTestBucketObject(target, foreign);
             }
           }
-        });
+        }, copyResultOfMultipart);
         const upload = () =>
           doPutFiles(httpClient, type, [
             { remotefileName: "cond-forbidden.png", localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
@@ -2248,6 +2254,35 @@ exports = module.exports = function (httpClient, type) {
         await assertNoNewTmpFiles(tmpBefore);
       });
     }
+
+    it("a delete after a forbidden HEAD (403) uses the ETag of the file, not the one of the probe copy", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-probe.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-cond-probe.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+      // HEAD forbidden, and the copies of the file get another ETag (as for a multipart object)
+      restoreS3 = interceptS3(
+        async (command) => {
+          if (command.constructor.name === "HeadObjectCommand" && commandKey(command) === target) {
+            throw s3ForbiddenError();
+          }
+        },
+        (command, response) =>
+          command.constructor.name === "CopyObjectCommand" && String(command.input.CopySource).endsWith(`/${target}`)
+            ? { ...response, CopyObjectResult: { ...response.CopyObjectResult, ETag: '"0123456789abcdef0123456789abcdef-2"' } }
+            : response
+      );
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.equal(res.status, 204);
+      assert.deepEqual(await listObjectsWithPrefix(target), [], "the file was not deleted");
+      await assertNoNewTmpFiles(tmpBefore);
+    });
 
     for (const existing of [false, true]) {
       it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {

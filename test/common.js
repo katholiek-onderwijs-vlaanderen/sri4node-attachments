@@ -775,7 +775,9 @@ function emulateMissingListBucketPermission() {
     try {
       return await originalSend.call(this, command, ...rest);
     } catch (err) {
-      if (command.constructor.name === "HeadObjectCommand" && err?.$metadata?.httpStatusCode === 404) {
+      // a HEAD or GET of a missing object answers 403 without s3:ListBucket
+      const name = command.constructor.name;
+      if ((name === "HeadObjectCommand" || name === "GetObjectCommand") && (err?.$metadata?.httpStatusCode === 404 || err?.name === "NoSuchKey")) {
         throw s3ForbiddenError();
       }
       throw err;

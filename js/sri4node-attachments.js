@@ -2135,8 +2135,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         return null;
       }
       if (err?.$metadata?.httpStatusCode === 403 || err?.name === "Forbidden") {
-        // ambiguous: without s3:ListBucket a missing object gives 403 as well (see existsOnS3)
-        return await probeEtagByCopy(s3filename);
+        // ambiguous: without s3:ListBucket a missing object gives 403 as well (see headEtag)
+        const exists = await probeExistenceByCopy(s3filename);
+        if (exists === false) {
+          return null;
+        }
+        return exists ? await getEtagByGet(s3filename) : undefined;
       }
       return undefined;
     }
@@ -2144,29 +2148,60 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
 
   /**
    * Resolves an ambiguous HEAD (403) by copying the object to a temporary probe object: a
-   * successful copy proves it exists (and gives its ETag), a 404 (NoSuchKey) proves it does not.
-   * Anything else stays unknown.
+   * successful copy proves it exists, a 404 (NoSuchKey) proves it does not. Anything else stays
+   * unknown. The ETag of the probe is not the one of the object (e.g. for a multipart object).
    * @param {string} s3filename
-   * @returns {Promise<string | null | undefined>}
+   * @returns {Promise<boolean | undefined>}
    */
-  async function probeEtagByCopy(s3filename) {
+  async function probeExistenceByCopy(s3filename) {
     const probeFileName = getTmpFilename(`probe-${s3filename}`);
     try {
-      const result = await copyFileKeepMetadata(probeFileName, s3filename);
+      await copyFileKeepMetadata(probeFileName, s3filename);
       await deleteFromS3Logged(
         [probeFileName],
         `[getEtagOrNull] removing probe ${probeFileName} failed`
       );
-      return result?.CopyObjectResult?.ETag;
+      return true;
     } catch (err) {
       if (isS3NotFoundError(err)) {
-        return null;
+        return false;
       }
       // the copy may have been executed anyway
       await deleteFromS3Logged(
         [probeFileName],
         `[getEtagOrNull] removing probe ${probeFileName} failed`
       );
+      return undefined;
+    }
+  }
+
+  /**
+   * Returns the ETag of an existing object by a GET of its first byte (used when its HEAD is
+   * forbidden), undefined when unknown (e.g. the GET is forbidden as well).
+   * @param {string} s3filename
+   * @returns {Promise<string | undefined>}
+   */
+  async function getEtagByGet(s3filename) {
+    const awss3 = getAWSS3Client();
+    const get = async (/** @type {string | undefined} */ Range) => {
+      const res = await awss3.send(
+        new S3.GetObjectCommand({ Bucket: fullPluginConfig.s3bucket, Key: s3filename, Range })
+      );
+      /** @type {any} */ (res.Body)?.destroy?.();
+      return res.ETag;
+    };
+    try {
+      try {
+        return await get("bytes=0-0");
+      } catch (err) {
+        // an empty object has no first byte
+        if (err?.$metadata?.httpStatusCode === 416 || err?.name === "InvalidRange") {
+          return await get(undefined);
+        }
+        throw err;
+      }
+    } catch (err) {
+      debug(`[getEtagByGet] the ETag of ${s3filename} is unknown: ${err?.name}`);
       return undefined;
     }
   }
@@ -2395,13 +2430,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           r.originalEtag = etag;
           r.backupFileName = getTmpFilename(`backup-${r.filename}`);
           try {
-            const backup = await copyFileKeepMetadata(r.backupFileName, r.target);
+            await copyFileKeepMetadata(r.backupFileName, r.target);
             logBackupCreated(r.target, r.backupFileName);
             if (etag === undefined) {
               // HEAD gave 403 (unknown), but the target exists: the promotion must still be
-              // conditional on the backed up state. The copy of a single-part object has its
-              // ETag; for a multipart object it differs, and S3 refuses the promotion (412).
-              r.originalEtag = backup?.CopyObjectResult?.ETag;
+              // conditional on the backed up state (the ETag of the backup is not the one of the
+              // target, e.g. for a multipart object)
+              r.originalEtag = await getEtagByGet(r.target);
               if (!r.originalEtag && fullPluginConfig.conditionalWrites) {
                 throw new Error(
                   `[renameAttachmentsToRealNames] the ETag of ${r.target} is unknown: it is not overwritten unconditionally`
@@ -2425,6 +2460,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       await settleAllOrThrow(
         renames.map(async (r) => {
           debug(`Rename ${r.tmpFileName} to ${r.target}`);
+          if (fullPluginConfig.conditionalWrites && r.existed && !r.originalEtag) {
+            // fail closed (see step 1): never overwrite unconditionally
+            throw new Error(
+              `[renameAttachmentsToRealNames] the ETag of ${r.target} is unknown: it is not overwritten unconditionally`
+            );
+          }
           r.copyAttempted = true;
           // conditional on the state the backup was taken from: a copy that reports an error and
           // is executed by S3 later can then not overwrite newer content of another request
