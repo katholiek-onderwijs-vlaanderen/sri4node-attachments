@@ -1377,9 +1377,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     try {
       if (etag) {
         await deleteFromS3IfMatch(remoteFilename, etag);
-      } else {
+      } else if (etag === undefined) {
+        // unknown (e.g. a 403 without s3:ListBucket, or conditional writes disabled)
         await deleteFromS3([remoteFilename]);
       }
+      // null: known to be absent, nothing to delete (a delete could remove a file someone else
+      // created in the meantime)
       if (change) {
         change.uncertain = false;
       }
@@ -2431,14 +2434,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   /**
    * Undoes the renames that were attempted (an attempted copy may have been executed by S3
    * even when it reported an error): newly created files are removed, overwritten files are
-   * restored from their backup. This is safe because the caller holds the locks on the targets
-   * (see lockS3Objects), so nobody else wrote them in the meantime.
+   * restored from their backup.
    *
-   * A copy whose outcome is unknown (it reported an error, e.g. a timeout) may still be executed
-   * by S3 after this rollback, and then overwrite the restored file (or recreate a removed new
-   * file). To limit that, its tmp source is removed before restoring (a copy that has not started
-   * yet can then no longer succeed), and its backup is kept and logged so the original content
-   * can always be recovered.
+   * A target is only changed when it holds the result of the copy, checked by S3 itself (see
+   * conditionalWrites): the ETag of a confirmed copy is in its result. For a copy whose outcome
+   * is unknown (it reported an error, e.g. a timeout) the result is identified by the ETag of its
+   * source: the copy of a single-part object has the same ETag. When the target still holds its
+   * previous state, there is nothing to undo; otherwise (e.g. a multipart source) the target is
+   * left as is, its backup kept and logged: it could have been written by someone else.
+   *
+   * A copy with an unknown outcome may still be executed by S3 after this rollback, and then
+   * overwrite the restored file (or create a removed new file again). To limit that, its tmp
+   * source is removed before undoing (a copy that has not started yet can then no longer succeed),
+   * and its backup is kept and logged so the original content can always be recovered.
    * Other backups are removed afterwards (also the ones whose creation reported an error, they
    * may exist anyway), unless the restore failed: then the backup is kept and logged so it can be
    * restored manually.
@@ -2447,71 +2455,89 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    */
   async function undoRenames(renames) {
     const attempted = renames.filter((r) => r.copyAttempted);
-    const uncertain = attempted.filter((r) => !r.copyConfirmed);
     // a copy is only attempted after all backups were confirmed, so an existing target always
     // has a confirmed backup here
-    const newTargets = attempted.filter((r) => !r.existed);
-    // a confirmed copy is undone conditionally on its own result (see conditionalWrites)
-    const toDeleteIfMatch = newTargets.filter((r) => r.copyConfirmed && r.etag);
-    const toDelete = newTargets.filter((r) => !toDeleteIfMatch.includes(r)).map((r) => r.target);
-    const toRestore = attempted.filter((r) => r.existed && r.backupConfirmed);
+    /** @type {string[]} */
     const backupsToRemove = renames
-      .filter((r) => r.backupFileName && !toRestore.includes(r))
-      .map((r) => r.backupFileName);
+      .filter((r) => r.backupFileName && !(attempted.includes(r) && r.existed))
+      .map((r) => /** @type {string} */ (r.backupFileName));
 
+    /**
+     * @param {string} s3filename
+     * @returns {Promise<string | null | undefined>} see headEtag, undefined on any error
+     */
+    const headEtagOrUnknown = async (s3filename) => {
+      try {
+        return await headEtag(s3filename);
+      } catch {
+        return undefined;
+      }
+    };
+    // before the sources are removed (see above)
+    const withoutResult = attempted.filter((r) => !r.etag);
+    const sourceEtags = new Map(
+      await Promise.all(
+        withoutResult.map(async (r) => {
+          const etag = await headEtagOrUnknown(r.tmpFileName);
+          // the ETag of a multipart object is not the one of its copy
+          return /** @type {const} */ ([r, etag && !etag.includes("-") ? etag : undefined]);
+        })
+      )
+    );
     await deleteFromS3Logged(
-      uncertain.map((r) => r.tmpFileName),
+      attempted.filter((r) => !r.copyConfirmed).map((r) => r.tmpFileName),
       "[undoRenames] removing the sources of the copies with an unknown outcome failed"
     );
 
     await Promise.all(
-      toRestore.map(async (r) => {
+      attempted.map(async (r) => {
+        const kept = r.existed ? `, the original file is kept as ${r.backupFileName}` : "";
+        const late = r.existed
+          ? `the failed copy to it may still be executed by S3 and overwrite it${kept}`
+          : "the failed copy to it may still be executed by S3 and create it (without a database record)";
+        let resultEtag = r.etag;
+        if (!resultEtag) {
+          const current = await headEtagOrUnknown(r.target);
+          const previous = r.existed ? r.originalEtag : null;
+          if (current !== undefined && previous !== undefined && current === previous) {
+            error({ msg: `[undoRenames] ${r.target} was not changed (yet), but ${late}` });
+            return;
+          }
+          if (!current || current !== sourceEtags.get(r)) {
+            error({
+              msg: `[undoRenames] ${r.target} is left as is: it can not be established that it holds the result of the failed copy (it may have been written by someone else)${kept}`,
+            });
+            return;
+          }
+          resultEtag = current;
+        }
         try {
-          await copyFileKeepMetadata(
-            r.target,
-            r.backupFileName,
-            r.copyConfirmed && r.etag ? { IfMatch: r.etag } : undefined
-          );
+          if (r.existed) {
+            await copyFileKeepMetadata(
+              r.target,
+              /** @type {string} */ (r.backupFileName),
+              { IfMatch: resultEtag }
+            );
+          } else {
+            await deleteFromS3IfMatch(r.target, resultEtag);
+          }
         } catch (err) {
           error({
-            msg: `[undoRenames] restoring ${r.target} failed, the original file is kept as ${r.backupFileName}`,
+            msg: `[undoRenames] ${r.existed ? "restoring" : "removing"} ${r.target} failed (or it was changed by someone else in the meantime)${kept}`,
             error: errorToLogObject(err),
           });
           return;
         }
-        if (r.copyConfirmed) {
-          backupsToRemove.push(r.backupFileName);
-        } else {
-          error({
-            msg: `[undoRenames] ${r.target} was restored, but the failed copy to it may still be executed by S3 and overwrite it: the original file is kept as ${r.backupFileName}`,
-          });
+        if (!r.copyConfirmed) {
+          error({ msg: `[undoRenames] ${r.target} was ${r.existed ? "restored" : "removed"}, but ${late}` });
+        } else if (r.existed) {
+          backupsToRemove.push(/** @type {string} */ (r.backupFileName));
         }
       })
     );
-
-    await Promise.all(
-      toDeleteIfMatch.map(async (r) => {
-        try {
-          await deleteFromS3IfMatch(r.target, /** @type {string} */ (r.etag));
-        } catch (err) {
-          error({
-            msg: `[undoRenames] removing ${r.target} failed (or it was changed by someone else in the meantime)`,
-            error: errorToLogObject(err),
-          });
-        }
-      })
-    );
-
-    uncertain
-      .filter((r) => !r.existed)
-      .forEach((r) =>
-        error({
-          msg: `[undoRenames] ${r.target} was removed, but the failed copy to it may still be executed by S3 and create it again (without a database record)`,
-        })
-      );
 
     await deleteFromS3Logged(
-      [...toDelete, ...backupsToRemove],
+      backupsToRemove,
       "[undoRenames] cleanup after failed rename failed"
     );
   }

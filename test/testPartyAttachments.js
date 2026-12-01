@@ -2088,6 +2088,93 @@ exports = module.exports = function (httpClient, type) {
       await assertNoNewTmpFiles(tmpBefore);
     });
 
+    it("a delete of a file that is absent does not remove a file created by someone else right after", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-absent.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-cond-absent.png`;
+      // the file is absent at the HEAD of the delete (e.g. removed by hand), and created by
+      // someone else right after it: emulated by a HEAD that answers 404 for an existing file
+      const foreign = fs.readFileSync("test/images/avatar-blue.png");
+      await putTestBucketObject(target, foreign);
+      let interfered = false;
+      restoreS3 = interceptS3(async (command) => {
+        if (command.constructor.name === "HeadObjectCommand" && commandKey(command) === target) {
+          interfered = true;
+          throw Object.assign(new Error("NotFound"), { name: "NotFound", $fault: "client", $metadata: { httpStatusCode: 404 } });
+        }
+      });
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.equal(res.status, 204);
+      assert.ok(interfered, "the HEAD of the delete was not intercepted");
+      assert.deepEqual(await getTestBucketObject(target), foreign, "the file of someone else was removed");
+    });
+
+    for (const existing of [false, true]) {
+      it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {
+        const resourceHref = await createParty();
+        const resourceKey = resourceHref.split("/").pop();
+        const target = `${resourceKey}-cond-timeout.png`;
+        const attachmentKey = uuidv4();
+        if (existing) {
+          await uploadFilesAndCheck(httpClient, [
+            { remotefileName: "cond-timeout.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+          ]);
+        }
+        const tmpBefore = new Set(await listTmpObjects());
+        const foreign = fs.readFileSync("test/images/avatar-blue.png");
+
+        // the promotion reports an error (e.g. a timeout) without being executed, and someone else
+        // writes the target in the meantime
+        let interfered = false;
+        const logs = await captureServerLogsOrThrow(async () => {
+          restoreS3 = interceptS3(async (command) => {
+            if (
+              command.constructor.name === "CopyObjectCommand" &&
+              commandKey(command) === target &&
+              String(command.input.CopySource).endsWith("-cond-timeout.png.tmp") &&
+              !String(command.input.CopySource).includes("-backup-") &&
+              !interfered
+            ) {
+              interfered = true;
+              await putTestBucketObject(target, foreign);
+              throw new Error("injected timeout of the promotion");
+            }
+          });
+          await expectRequestError(
+            () =>
+              doPutFiles(httpClient, type, [
+                { remotefileName: "cond-timeout.png", localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
+              ]),
+            500,
+            "internal.server.error"
+          );
+        });
+        restoreS3();
+        restoreS3 = undefined;
+
+        assert.ok(interfered, "the promotion was not intercepted");
+        assert.deepEqual(await getTestBucketObject(target), foreign, "the content of someone else was undone");
+        const allLogs = logs.join("");
+        assert.ok(allLogs.includes(`${target} is left as is`), "leaving the target is not logged");
+        const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+        if (existing) {
+          // the original is kept as the logged backup
+          assert.equal(leftovers.length, 1, `expected only the kept backup, got: ${leftovers.join(", ")}`);
+          assert.match(leftovers[0], /-backup-cond-timeout\.png\.tmp$/);
+          assert.ok(allLogs.includes(leftovers[0]), "the kept backup is not logged");
+          assert.deepEqual(await getTestBucketObject(leftovers[0]), fs.readFileSync("test/images/orange-boy-icon.png"));
+        } else {
+          assert.deepEqual(leftovers, []);
+        }
+      });
+    }
+
     it("a delete does not remove content written by someone else in the meantime", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();
