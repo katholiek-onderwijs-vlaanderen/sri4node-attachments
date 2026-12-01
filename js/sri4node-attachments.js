@@ -1511,13 +1511,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       throw deleteFailed(new Error(`the state of ${remoteFilename} on S3 is unknown`));
     }
     if (state === FORBIDDEN && pendingTx) {
-      // missing (without s3:ListBucket) or not readable: it can not be backed up, so a delete
-      // could not be undone when the database transaction is rolled back
-      throw deleteFailed(
-        new Error(
-          `${remoteFilename} is missing or not readable (403): it is not deleted, as it can not be backed up (grant s3:ListBucket to tell a missing file apart)`
-        )
-      );
+      // missing (without s3:ListBucket S3 answers 403 for a missing file) or not readable. It can
+      // not be backed up, so a delete could not be undone when the database transaction is rolled
+      // back: it is left as is, and the attachment is deleted (most likely the file is missing
+      // anyway). Logged, so a file that exists but is not readable can be removed by hand.
+      error({
+        msg: `[handleFileDelete] ${remoteFilename} is missing or not readable (403 on HEAD and GET): it is not deleted on S3, as it can not be backed up (grant s3:ListBucket to tell a missing file apart); remove it by hand if it exists`,
+      });
+      return;
     }
     /** @type {string | undefined} */
     let backupFileName;

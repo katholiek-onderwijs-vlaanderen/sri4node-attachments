@@ -520,7 +520,7 @@ describe("delete of a file that HEAD and GET answer with 403, plugin installed",
   const forbidden = () =>
     Object.assign(new Error("AccessDenied"), { name: "AccessDenied", $fault: "client", $metadata: { httpStatusCode: 403 } });
 
-  it("is refused: missing (without s3:ListBucket) or not readable, so it can not be backed up", async () => {
+  it("succeeds without deleting it: missing (without s3:ListBucket) or not readable, so it can not be backed up", async () => {
     const originalSend = S3.S3Client.prototype.send;
     const sent = [];
     S3.S3Client.prototype.send = async function (command) {
@@ -557,7 +557,8 @@ describe("delete of a file that HEAD and GET answer with 403, plugin installed",
         $config: { pgp: () => ({ connect: async () => fenceConnection, $pool: { end: async () => {} } }) },
       });
       const sriRequest = { params: { key: "res1", attachmentKey: "k1" }, SriError };
-      await assert.rejects(route.handler(tx, sriRequest, {}, {}), (err) => err.status === 500);
+      const res = await route.handler(tx, sriRequest, {}, {});
+      assert.equal(res.status, 204);
       assert.ok(!sent.includes("DeleteObjectsCommand"), "a file without backup was deleted");
       assert.ok(!sent.includes("CopyObjectCommand"), "a backup of a forbidden file was attempted");
       // the fence before the transaction lock: never wait on a fence while holding a tx lock
