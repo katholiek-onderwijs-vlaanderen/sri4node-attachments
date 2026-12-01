@@ -742,12 +742,13 @@ function emulateConditionalWrites() {
 
 /**
  * Creates an error like the one the S3 client throws for a 412 answer (conditional write).
+ * @param {number} [attempts] the number of attempts of the SDK (more than 1: a retry got the 412)
  */
-function s3PreconditionFailedError() {
+function s3PreconditionFailedError(attempts = 1) {
   return Object.assign(new Error("PreconditionFailed"), {
     name: "PreconditionFailed",
     $fault: "client",
-    $metadata: { httpStatusCode: 412 },
+    $metadata: { httpStatusCode: 412, attempts },
   });
 }
 

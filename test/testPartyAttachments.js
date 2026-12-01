@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { s3PreconditionFailedError, doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const FormData = require("form-data");
 const { Readable } = require("stream");
@@ -2142,6 +2142,58 @@ exports = module.exports = function (httpClient, type) {
       restoreS3 = undefined;
       assert.ok(!deleted, "a delete was sent for a file in an unknown state");
       assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
+    it("a promotion that was executed but whose retry got a 412 is undone, and the backup is kept", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-cond-retry.png`;
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-retry.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+
+      // the promotion is executed, its response is lost and the retry of the SDK (same condition)
+      // fails on the result of the first attempt
+      let retried = false;
+      const logs = await captureServerLogsOrThrow(async () => {
+        restoreS3 = interceptS3(
+          () => {},
+          (command, response) => {
+            if (
+              command.constructor.name === "CopyObjectCommand" &&
+              commandKey(command) === target &&
+              String(command.input.CopySource).endsWith("-cond-retry.png.tmp") &&
+              !String(command.input.CopySource).includes("-backup-") &&
+              !retried
+            ) {
+              retried = true;
+              throw s3PreconditionFailedError(2);
+            }
+            return response;
+          }
+        );
+        await expectRequestError(
+          () =>
+            doPutFiles(httpClient, type, [
+              { remotefileName: "cond-retry.png", localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
+            ]),
+          500,
+          "internal.server.error"
+        );
+      });
+      restoreS3();
+      restoreS3 = undefined;
+
+      assert.ok(retried, "the promotion was not intercepted");
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"), "the original was not restored");
+      // S3 may still execute the promotion later (unknown outcome): the backup is kept and logged
+      const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+      assert.equal(leftovers.length, 1, `expected only the kept backup, got: ${leftovers.join(", ")}`);
+      assert.match(leftovers[0], /-backup-cond-retry\.png\.tmp$/);
+      assert.ok(logs.join("").includes(leftovers[0]), "the kept backup is not logged");
+      assert.deepEqual(await getTestBucketObject(leftovers[0]), fs.readFileSync("test/images/orange-boy-icon.png"));
     });
 
     for (const existing of [false, true]) {

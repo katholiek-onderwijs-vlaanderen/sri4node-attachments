@@ -1172,8 +1172,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
-   * Is this an S3 error that proves a conditional write was not executed? 412: the condition does
-   * not hold, 409: a concurrent conditional write on the same object.
+   * Is this an S3 error that proves a conditional write was not executed? Only when the SDK made
+   * one attempt: it retries with the same condition, so a retry of a write that was executed but
+   * whose response was lost (e.g. a timeout) fails on its own result.
+   * @param {any} err
+   * @returns {boolean}
+   */
+  function isS3WriteCertainlyRefused(err) {
+    return isS3ConditionFailedError(err) && err?.$metadata?.attempts === 1;
+  }
+
+  /**
+   * Is this an S3 error of a refused condition? 412: the condition does not hold, 409: a
+   * concurrent conditional write on the same object. See isS3WriteCertainlyRefused.
    * @param {any} err
    * @returns {boolean}
    */
@@ -1423,7 +1434,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         change.uncertain = false;
       }
     } catch (err) {
-      if (change && isS3ConditionFailedError(err)) {
+      if (change && isS3WriteCertainlyRefused(err)) {
         change.uncertain = false; // certainly not executed
       }
       throw deleteFailed(err);
@@ -2417,7 +2428,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           try {
             result = await copyFile(r.target, r.tmpFileName, r.attachmentKey, condition);
           } catch (err) {
-            if (condition && isS3ConditionFailedError(err)) {
+            if (condition && isS3WriteCertainlyRefused(err)) {
               // certainly not executed: the target is not ours to undo
               r.copyAttempted = false;
             }
