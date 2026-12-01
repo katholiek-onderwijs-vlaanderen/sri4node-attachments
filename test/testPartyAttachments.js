@@ -2371,6 +2371,36 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
     });
 
+    it("a rollback after a refused delete does not recreate the file when someone else deleted it", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "refused.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-refused.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+      // the delete is refused by S3 (certainly not executed), and the file is deleted by someone
+      // else before the rollback is finalized
+      let refused = false;
+      restoreS3 = interceptS3(async (command) => {
+        if (command.constructor.name === "DeleteObjectCommand" && commandKey(command) === target && !refused) {
+          refused = true;
+          await deleteTestBucketObject(target);
+          throw s3PreconditionFailedError();
+        }
+      });
+      await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+        await assertNoNewTmpFiles(tmpBefore); // the backup is removed
+      });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.ok(refused, "the delete was not intercepted");
+      assert.deepEqual(await listObjectsWithPrefix(target), [], "the file was recreated by the rollback");
+    });
+
     it("a restore whose backup is missing logs that, not a concurrent change", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();

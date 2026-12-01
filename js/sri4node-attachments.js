@@ -365,6 +365,24 @@ function registerS3Change(pending, change) {
 }
 
 /**
+ * After an undo outside the finalization (see undoRenames), hands the state the target got to
+ * the latest registered change of the same object, which expects it then (see
+ * TPendingS3Change.setExpectedEtag).
+ * @param {TPendingTx | undefined} pending
+ * @param {string} objectKey bucket and key (see getLockKey)
+ * @param {string | null | undefined} etag
+ */
+function handOverUndoneState(pending, objectKey, etag) {
+  if (!pending || etag === undefined) {
+    return;
+  }
+  [...pending.changes]
+    .reverse()
+    .find((c) => c.target === objectKey)
+    ?.setExpectedEtag?.(etag);
+}
+
+/**
  * Takes the fence locks of the keys (see above), held until the S3 changes are finalized.
  * @param {TPendingTx} pending
  * @param {string[]} keys
@@ -1578,7 +1596,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       }
     } catch (err) {
       if (change && (isS3WriteCertainlyRefused(err) || err?.notExecuted)) {
-        change.uncertain = false; // certainly not executed
+        // certainly not executed: a rollback must not restore the file (someone else may delete
+        // it afterwards), only remove the backup
+        change.uncertain = false;
+        change.notExecuted = true;
       }
       throw deleteFailed(err);
     }
@@ -2393,10 +2414,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    *   originalEtag?: string,
    *   expectedEtag: string | null,
    *   uncertain?: boolean,
+   *   notExecuted?: boolean,
    * } } TS3Change
    *  originalEtag: the ETag of the target before the change (the backup is a copy, its ETag
    *  differs for a multipart object)
    *  expectedEtag: the ETag of the target after the change (null: the target was deleted)
+   *  notExecuted: the change was certainly not executed (refused by S3), only its backup is left
    *  uncertain: the change reported an error, so S3 may still execute it later
    */
 
@@ -2418,7 +2441,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       },
       onRollback: () => undoS3Change(change),
       conditional: fullPluginConfig.conditionalWrites,
-      target: change.target,
+      // the identity of the object, also across attachment utils (buckets) in one transaction
+      target: getLockKey(change.target),
       setExpectedEtag: (etag) => {
         change.expectedEtag = etag;
       },
@@ -2450,10 +2474,17 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @returns {Promise<string | null | undefined>} the ETag of the target afterwards (null: absent,
    *   undefined: unknown), see TPendingS3Change
    */
-  async function undoS3Change({ target, backupFileName, originalEtag, expectedEtag, uncertain }) {
+  async function undoS3Change({ target, backupFileName, originalEtag, expectedEtag, uncertain, notExecuted }) {
     const kept = backupFileName
       ? `, the previous version is kept as ${backupFileName}`
       : "";
+    if (notExecuted) {
+      // nothing to undo; the target is not ours to touch
+      if (backupFileName) {
+        await deleteFromS3Logged([backupFileName], `[finalize] removing backup ${backupFileName} failed`);
+      }
+      return undefined;
+    }
     const current = await getEtagOrNull(target);
     if (current === undefined || current !== expectedEtag) {
       // the change did not happen (e.g. a failed delete): the target holds the previous version
@@ -2752,7 +2783,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         );
       }
     } catch (err) {
-      await undoRenames(renames);
+      await undoRenames(renames, pendingTx);
       throw err; // the tmp files are removed by handleErrorDuringUploadOrCopy
     }
 
@@ -2804,8 +2835,9 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * restored manually.
    *
    * @param {Array<TRename>} renames
+   * @param {TPendingTx | undefined} pendingTx see handOverUndoneState
    */
-  async function undoRenames(renames) {
+  async function undoRenames(renames, pendingTx) {
     const attempted = renames.filter((r) => r.copyAttempted);
     // a copy is only attempted after all backups were confirmed, so an existing target always
     // has a confirmed backup here
@@ -2860,10 +2892,17 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         }
         try {
           if (r.existed) {
-            await copyFileKeepMetadata(
+            const restored = await copyFileKeepMetadata(
               r.target,
               /** @type {string} */ (r.backupFileName),
               { IfMatch: resultEtag }
+            );
+            // an earlier change of the same object in this transaction expects the restored state
+            // (a restored copy can get another ETag, e.g. with SSE-KMS)
+            handOverUndoneState(
+              pendingTx,
+              getLockKey(r.target),
+              restored?.CopyObjectResult?.ETag ?? (await getEtagOrNull(r.target))
             );
           } else {
             await deleteFromS3IfMatch(r.target, resultEtag);
