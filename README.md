@@ -21,7 +21,8 @@ const attachments = sri4nodeAttachments.configure({
   maxRetries: 3,
   createBucketIfNotExists: true, //optional, if true, creates the bucket if it doesnt exist yet.
   checkFileExistence: true, // optional, checks if the file already exists in s3
-  conditionalWrites: true // optional (default true), see below
+  conditionalWrites: true, // optional (default true), see below
+  fenceLockTimeoutMs: 60000 // optional (default 60000), the maximum wait for a file another request is changing (503 file.busy)
 });
 //
 // Then pass the attachments plugin with your resource, and add its sri4node plugin
@@ -412,7 +413,8 @@ async function addAttachments(tx, sriReq, elements) {
   - a server process that stops (crash, kill) between the S3 changes and their finalization: PostgreSQL rolls back the transaction, but the S3 changes stay. The original is still in the bucket as the logged backup, and must be restored by hand.
   - a lost fence connection (database restart, network error) releases the session locks while the request still runs, so another request can change the same files. With `conditionalWrites` that is harmless for the undo (see above). Without it, a rollback then does not undo anything: the files are left as they are and the backups are kept and logged; the loss is noticed from the events of the connection and by a query just before the undo, a loss during the undo itself is not.
   - an S3 request with an unknown outcome that S3 executes late, after the rollback was undone, can still undo that restore (e.g. a late delete removes the restored file): its backup is always kept and logged. Without `conditionalWrites` it can also overwrite or remove newer content of a later request.
-  - two batches with several sub-lists take their transaction locks per sub-list, so not in one sorted order: they can deadlock. PostgreSQL detects that and fails one of them (500, rolled back), it never hangs.
+  - two batches with several sub-lists take their fence locks per sub-list, so not in one sorted order: they can deadlock. PostgreSQL detects that (the waits are between fence sessions) and fails one of them (500, rolled back).
+  - a cycle through a fence and locks of the application (e.g. a row that `runAfterUpload` or an earlier request of the same batch locked, while the request holding the fence waits for that row) is not visible to PostgreSQL. Therefore the wait for a fence is bounded by `fenceLockTimeoutMs` (default 60000, a PostgreSQL `lock_timeout` on the fence connection only): the waiting request fails with 503 `file.busy` and is rolled back, so the other one can continue. A legitimate wait longer than that (another request still uploading the same file) fails the same way.
   - a `runAfterUpload` (or other handler code) that waits within the handler for another request on the same files, waits for a lock that the request itself holds.
 - uploaded and copied files are first stored as temporary objects (`<uuid>-<filename>.tmp`), and an attachment that is overwritten is first backed up (`<uuid>-backup-<filename>.tmp`). These are removed when the request is committed or rolled back (the backups only after the database transaction has ended, see above). Some objects can be left behind on purpose, and are always logged as an error:
   - when the copy of a file to its real name fails with an unknown outcome (e.g. a timeout), S3 may still execute that copy after the rollback. The restored attachment can then be overwritten, so its backup is kept: the error log names both the attachment and its backup, so the original can be restored by hand. If the copy created a new attachment, that file is removed in the rollback, but S3 may create it again later without a database record (the log names it). Such a leftover file makes a later upload with the same filename and another key fail with `file.already.exists`, so remove it.

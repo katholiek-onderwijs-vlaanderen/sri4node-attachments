@@ -13,6 +13,7 @@
 - writes to attachment files (promotion, delete and the undo after a rollback) are conditional S3 requests (`If-Match` / `If-None-Match`), so they never overwrite or remove content changed by someone else in the meantime, also not when S3 executes them late: new option `conditionalWrites` (default true, needs AWS S3 and s3:GetObject); a request whose condition is not sent by the installed SDK fails instead of writing unconditionally
 - a delete of an attachment fails (500 `delete.failed`) when S3 reports that the file could not be deleted (DeleteObjects reports this per object, without an error), instead of reporting success
 - a request that writes the same file more than once (two uploads or copies to the same resource and filename) is refused with 409 `file.duplicate`
+- the wait for a file that another request is changing is bounded by the new option `fenceLockTimeoutMs` (default 60000): it fails with 503 `file.busy` instead of possibly hanging in a cycle PostgreSQL does not detect
 - removed unused @aws-sdk/s3-presigned-post dependency
 - removed obsolete and unused customRouteForPreSignedUpload function
 - BREAKING: customRouteForGet and customRouteForDelete (`/:key/attachments/:attachmentKey`) only match UUID attachment keys (lowercase hex), other keys get a 404

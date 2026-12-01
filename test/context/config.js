@@ -18,6 +18,9 @@ module.exports = async function (handleMultipleUploadsTogether = false, uploadIn
       s3region: "eu-west-1",
       handleMultipleUploadsTogether,
       uploadInSequence,
+      // shorter than the default (60s), so the timeout can be tested (fence waits in the other
+      // tests stay well below it)
+      fenceLockTimeoutMs: 5000,
     },
     sri4node
   );

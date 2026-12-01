@@ -149,6 +149,11 @@ async function lockKeysInTx(t, keys) {
  * transaction lock is then only contended by requests without the plugin. Waits between fences
  * (e.g. two batches whose sub-lists take their keys in another order) are waits between fence
  * sessions, which PostgreSQL detects. A finalization never waits for a database lock.
+ * A cycle through a fence and locks of the application itself (e.g. a row locked by
+ * runAfterUpload, or by an earlier request in the same batch, while another request that holds
+ * the fence waits for that row) can not be prevented by an order. Therefore the wait for a fence
+ * is bounded (fenceLockTimeoutMs, PostgreSQL lock_timeout on the fence connection): it fails with
+ * 503 file.busy, the transaction is rolled back and the other request can continue.
  */
 
 const FENCE_LOCK_NAMESPACE = "sri4node-attachments-fence";
@@ -363,18 +368,29 @@ function registerS3Change(pending, change) {
  * Takes the fence locks of the keys (see above), held until the S3 changes are finalized.
  * @param {TPendingTx} pending
  * @param {string[]} keys
+ * @param {number} [timeoutMs] the maximum wait for one lock (PostgreSQL lock_timeout)
  */
-async function lockFence(pending, keys) {
+async function lockFence(pending, keys, timeoutMs = 60000) {
   for (const key of [...new Set(keys)].sort()) {
     // requests in the same transaction (a batch) share the fence: every caller waits until the
     // lock is really acquired, not only the one that requested it
     let acquisition = pending.fenceKeys.get(key);
     if (!acquisition) {
+      // bounded: a fence is only released once its transaction is finalized, a dependency
+      // PostgreSQL does not see, so a cycle through it (e.g. with row locks of the application in
+      // the waiting transaction) is not detected as a deadlock. The wait fails instead.
       acquisition = pending.fenceConnection.any(
-        "SELECT pg_advisory_lock(hashtext($1), hashtext($2))",
-        [FENCE_LOCK_NAMESPACE, key]
+        "SET lock_timeout = $3; SELECT pg_advisory_lock(hashtext($1), hashtext($2))",
+        [FENCE_LOCK_NAMESPACE, key, Math.max(0, Math.round(timeoutMs))]
       );
       pending.fenceKeys.set(key, acquisition);
+      // a failed acquisition (timeout, deadlock, ...) is not cached: a later caller tries again
+      const failed = acquisition;
+      failed.catch(() => {
+        if (pending.fenceKeys.get(key) === failed) {
+          pending.fenceKeys.delete(key);
+        }
+      });
     }
     // eslint-disable-next-line no-await-in-loop
     await acquisition;
@@ -698,6 +714,7 @@ function requireConditionalHeaders(client) {
  *    uploadInSequence?: boolean,
  *    checkFileExistence?: boolean,
  *    conditionalWrites?: boolean,
+ *    fenceLockTimeoutMs?: number,
  *    security?: { plugin?: any, abilityPrepend: string, abilityAppend: string },
  * } } TSri4NodeAttachmentUtilsConfig
  *
@@ -771,6 +788,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     checkFileExistence: true,
     uploadInSequence: false,
     conditionalWrites: true,
+    fenceLockTimeoutMs: 60000,
     ...pluginConfig,
   };
 
@@ -2211,6 +2229,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @param {string} routeId the id of the calling route (binds it to its configuration)
    * @param {IDatabase} tx
    * @param {string[]} s3filenames
+   * @param {TSriRequest} sriRequest
    * Within the transaction the objects are also locked in process (see lockKeysInProcess), until
    * the returned unlock is called: the caller must call it (in a finally) once its S3 work is done
    * and the changes are registered.
@@ -2219,7 +2238,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    *   pending S3 changes of the transaction, or undefined when the plugin is not installed (then
    *   S3 changes are finalized right away)
    */
-  async function lockS3Objects(routeId, tx, s3filenames) {
+  async function lockS3Objects(routeId, tx, s3filenames, sriRequest) {
     const keys = s3filenames.map((f) => getLockKey(f));
     if (!keys.length) {
       // nothing on S3 to change (e.g. only file-less attachments): no fence connection needed
@@ -2251,7 +2270,24 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       // PostgreSQL does not see) could deadlock, e.g. with a batch whose sub-list savepoint was
       // rolled back (that releases its transaction locks, but not its fence).
       if (pending) {
-        await lockFence(pending, keys);
+        try {
+          await lockFence(pending, keys, fullPluginConfig.fenceLockTimeoutMs);
+        } catch (err) {
+          if (err?.code === "55P03") {
+            // lock_not_available: the lock timeout expired (see lockFence)
+            throw new sriRequest.SriError({
+              status: 503,
+              errors: [
+                {
+                  code: "file.busy",
+                  type: "ERROR",
+                  message: `Another request is still changing the file(s): try again later`,
+                },
+              ],
+            });
+          }
+          throw err;
+        }
       }
       await lockKeysInTx(tx, keys);
       const release = await lockKeysInProcess(tx, keys);
@@ -3049,7 +3085,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
             routeId,
             tx,
-            s3FileNamesToLock
+            s3FileNamesToLock,
+            sriRequest
           );
           unlock = unlockS3Objects;
 
@@ -3197,7 +3234,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
             routeId,
             tx,
-            s3FileNamesToLock
+            s3FileNamesToLock,
+            sriRequest
           );
           unlock = unlockS3Objects;
 
@@ -3356,9 +3394,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         );
         // wait for requests writing the same file: otherwise their rollback could restore the
         // file after this delete was reported as successful
-        const { pendingTx, unlock } = await lockS3Objects(routeId, tx, [
-          getS3FileNameBySriRequestAndAttachmentFilename(sriRequest, filename),
-        ]);
+        const { pendingTx, unlock } = await lockS3Objects(
+          routeId,
+          tx,
+          [getS3FileNameBySriRequestAndAttachmentFilename(sriRequest, filename)],
+          sriRequest
+        );
         try {
           await handleFileDelete(pendingTx, sriRequest, filename);
         } finally {

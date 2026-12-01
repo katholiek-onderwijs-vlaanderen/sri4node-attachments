@@ -2702,6 +2702,42 @@ exports = module.exports = function (httpClient, type) {
       }
     }
 
+    it("a request that waits too long for a fence fails with 503 file.busy instead of hanging", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "busy.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-busy.png`;
+      // another session holds the fence of the file (e.g. a request in a cycle PostgreSQL does not see)
+      const { Client } = require("pg");
+      const holder = new Client({ host: "localhost", port: 15435, database: "postgres", user: "postgres", password: "postgres" });
+      await holder.connect();
+      try {
+        await holder.query("SELECT pg_advisory_lock(hashtext($1), hashtext($2))", [
+          "sri4node-attachments-fence",
+          `tests3bucket/${target}`,
+        ]);
+        const started = Date.now();
+        await expectRequestError(
+          () => httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` }),
+          503,
+          "file.busy"
+        );
+        assert.ok(Date.now() - started >= 4500, "the request did not wait for the fence");
+      } finally {
+        await holder.query("SELECT pg_advisory_unlock_all()");
+        await holder.end();
+      }
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
+      // the fence connection of the failed request is released (no fence lock left)
+      for (let attempt = 0; attempt < 20 && (await countFenceLocks()) !== 0; attempt++) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(await countFenceLocks(), 0);
+    });
+
     it("a batch that changes the same attachment twice and then fails restores the original and releases the fence", async () => {
       const targetHref = await createParty();
       const targetKey = targetHref.split("/").pop();

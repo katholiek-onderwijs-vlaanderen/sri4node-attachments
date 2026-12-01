@@ -329,6 +329,31 @@ describe("finalization of S3 changes after the database transaction", () => {
     assert.deepEqual(queries, ["bucket/a"], "the lock is requested once");
   });
 
+  it("bounds the wait for a fence lock and does not cache a failed acquisition", async () => {
+    const lockFence = sri4nodeAttachments.__get__("lockFence");
+    const queries = [];
+    let fail = true;
+    const pending = {
+      fenceConnection: {
+        any: async (sql, params) => {
+          queries.push({ sql, params });
+          if (fail) {
+            fail = false;
+            throw Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" });
+          }
+        },
+      },
+      fenceKeys: new Map(),
+      changes: [],
+    };
+    await assert.rejects(lockFence(pending, ["bucket/a"], 5000), /lock timeout/);
+    // a later caller of the same transaction tries again instead of getting the cached failure
+    await lockFence(pending, ["bucket/a"], 5000);
+    assert.equal(queries.length, 2);
+    assert.match(queries[0].sql, /SET lock_timeout = \$3; SELECT pg_advisory_lock/);
+    assert.equal(queries[0].params[2], 5000);
+  });
+
   describe("install binds the routes to the database of their own configuration", () => {
     function fakeDb(name) {
       return {
