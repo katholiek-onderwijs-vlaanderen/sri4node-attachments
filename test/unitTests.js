@@ -133,6 +133,36 @@ describe("finalization of S3 changes after the database transaction", () => {
     assert.deepEqual(fenceLog, ["SELECT 1", "SELECT pg_advisory_unlock_all()", "done"]);
   });
 
+  it("lets the undo of an earlier change of the same file expect the state the later undo restored", async () => {
+    const log = [];
+    const tx = rolledBack();
+    // a restored copy can get another ETag than the original (multipart objects, SSE-KMS)
+    const first = {
+      ...recordingChange("first", log),
+      target: "X",
+      setExpectedEtag: (etag) => log.push(`first expects ${etag}`),
+    };
+    const other = { ...recordingChange("other", log), target: "Y", setExpectedEtag: (etag) => log.push(`other expects ${etag}`) };
+    const second = {
+      ...recordingChange("second", log),
+      target: "X",
+      onRollback: async () => {
+        log.push("rollback second");
+        return '"e3"';
+      },
+    };
+    registerPending(tx, [first, other, second]);
+    await finalizeTx(tx, "afterRequest");
+    assert.deepEqual(log, [
+      "rollback second",
+      'first expects "e3"',
+      "rollback other start",
+      "rollback other end",
+      "rollback first start",
+      "rollback first end",
+    ]);
+  });
+
   it("removes the backups after a commit", async () => {
     const log = [];
     const tx = { ctx: { finish: new Date(), success: true, result: undefined } };
@@ -485,7 +515,18 @@ describe("delete of a file that HEAD and GET answer with 403, plugin installed",
       );
       const route = utils.customRouteForDelete(async () => "gone.png", async () => {});
       config.resources.push({ customRoutes: [route] });
-      const fenceConnection = { any: async () => [], done: () => {} };
+      const locks = [];
+      tx.any = async (sql) => {
+        locks.push(sql.includes("xact") ? "tx" : sql);
+        return [];
+      };
+      const fenceConnection = {
+        any: async (sql) => {
+          locks.push(sql.includes("pg_advisory_lock") ? "fence" : sql);
+          return [];
+        },
+        done: () => {},
+      };
       attachmentsPlugin.install(config, {
         $cn: { host: "fake" },
         $config: { pgp: () => ({ connect: async () => fenceConnection, $pool: { end: async () => {} } }) },
@@ -494,6 +535,8 @@ describe("delete of a file that HEAD and GET answer with 403, plugin installed",
       await assert.rejects(route.handler(tx, sriRequest, {}, {}), (err) => err.status === 500);
       assert.ok(!sent.includes("DeleteObjectsCommand"), "a file without backup was deleted");
       assert.ok(!sent.includes("CopyObjectCommand"), "a backup of a forbidden file was attempted");
+      // the fence before the transaction lock: never wait on a fence while holding a tx lock
+      assert.deepEqual(locks.filter((l) => l === "fence" || l === "tx"), ["fence", "tx"]);
     } finally {
       S3.S3Client.prototype.send = originalSend;
       Object.assign(tx.ctx, { finish: new Date(), success: true });

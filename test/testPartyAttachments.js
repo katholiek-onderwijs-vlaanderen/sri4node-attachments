@@ -2478,6 +2478,23 @@ exports = module.exports = function (httpClient, type) {
       await assertNoNewTmpFiles(tmpBefore);
     });
 
+    it("a request that writes the same file twice is refused with a 409", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const tmpBefore = new Set(await listTmpObjects());
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "twice.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+            { remotefileName: "twice.png", localFilename: "test/images/avatar-blue.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        409,
+        "file.duplicate"
+      );
+      assert.deepEqual(await listObjectsWithPrefix(`${resourceKey}-twice`), []);
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
     for (const existing of [false, true]) {
       it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {
         const resourceHref = await createParty();

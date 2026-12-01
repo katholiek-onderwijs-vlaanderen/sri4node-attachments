@@ -140,11 +140,15 @@ async function lockKeysInTx(t, keys) {
  * Exclusion until the finalization is done ("fence"): the advisory locks of the transaction (see
  * lockKeysInTx) are released by its COMMIT or ROLLBACK, before S3 is finalized. Therefore the same
  * keys are also locked at session level on a connection of the own pool, and only released once
- * the S3 changes are finalized. A request takes its transaction locks first and the fence locks
- * second, so it waits for a previous request until that one is finalized as well.
- * No deadlock: the fence connection is taken before any lock, a request only waits for a fence
- * lock while holding the transaction lock of that key (so its previous holder already ended its
- * transaction), and a finalization never waits for a database lock.
+ * the S3 changes are finalized, so a request waits for a previous request until that one is
+ * finalized as well.
+ * No deadlock that PostgreSQL can not detect: the fence connection is taken before any lock; a
+ * request takes the fence locks first (sorted) and its transaction locks only once it holds the
+ * fence of all its keys, so it never waits on a fence while holding a transaction lock (a fence is
+ * only released once its transaction is finalized, a dependency PostgreSQL does not see). A
+ * transaction lock is then only contended by requests without the plugin. Waits between fences
+ * (e.g. two batches whose sub-lists take their keys in another order) are waits between fence
+ * sessions, which PostgreSQL detects. A finalization never waits for a database lock.
  */
 
 const FENCE_LOCK_NAMESPACE = "sri4node-attachments-fence";
@@ -155,10 +159,16 @@ const FINALIZATION_WATCHDOG_MS = 1000;
 /**
  * @typedef { {
  *   onCommit: () => Promise<void>,
- *   onRollback: () => Promise<void>,
+ *   onRollback: () => Promise<string | null | undefined>,
  *   onUnknown: (situation: string) => void,
  *   conditional?: boolean,
+ *   target?: string,
+ *   setExpectedEtag?: (etag: string | null) => void,
  * } } TPendingS3Change
+ *  onRollback: resolves to the ETag of the target after the undo (null: removed, undefined:
+ *  unknown or left as is), so the undo of an earlier change of the same target in the same
+ *  transaction expects that state (setExpectedEtag): a restored copy can get another ETag than the
+ *  original (multipart objects, SSE-KMS)
  *  conditional: the undo is a conditional S3 write (S3 itself refuses it when the file was
  *  changed by someone else), so it is safe without the fence as well
  * @typedef { { fenceDb: any, routeIds: string[] } } TFinalizationState
@@ -464,10 +474,18 @@ async function finalizeTxContext(rootCtx, trigger) {
         // can not overwrite their changes
         const fenceIntact = await isFenceIntact(pending);
         // one at a time in reverse order: the same file can have been changed more than once
-        for (const change of [...pending.changes].reverse()) {
+        const reversed = [...pending.changes].reverse();
+        for (const [i, change] of reversed.entries()) {
           if (fenceIntact || change.conditional) {
             // eslint-disable-next-line no-await-in-loop
-            await change.onRollback();
+            const after = await change.onRollback();
+            if (after !== undefined && change.target !== undefined) {
+              // the previous change of the same target left it as this undo restored it
+              reversed
+                .slice(i + 1)
+                .find((c) => c.target === change.target)
+                ?.setExpectedEtag?.(after);
+            }
           } else {
             change.onUnknown(
               "the database transaction was rolled back, but the fence connection was lost (other requests may have changed the file since)"
@@ -2227,10 +2245,15 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     // until unlock: the finalization of the transaction waits for the changes of this request
     const leave = pending ? enterS3Work(pending) : () => {};
     try {
-      await lockKeysInTx(tx, keys);
+      // the fence first: a request then only waits for a transaction lock after it holds the
+      // fence of all its keys, so it never waits on a fence while holding a transaction lock.
+      // Otherwise a cycle through a fence (released only when its transaction is finalized, which
+      // PostgreSQL does not see) could deadlock, e.g. with a batch whose sub-list savepoint was
+      // rolled back (that releases its transaction locks, but not its fence).
       if (pending) {
         await lockFence(pending, keys);
       }
+      await lockKeysInTx(tx, keys);
       const release = await lockKeysInProcess(tx, keys);
       return {
         pendingTx: pending,
@@ -2358,6 +2381,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       },
       onRollback: () => undoS3Change(change),
       conditional: fullPluginConfig.conditionalWrites,
+      target: change.target,
+      setExpectedEtag: (etag) => {
+        change.expectedEtag = etag;
+      },
       onUnknown: (situation) =>
         error({
           msg: `[finalize] ${situation}: ${change.target} is left as is${
@@ -2383,6 +2410,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * this undo, e.g. a late delete removes the restored file. Its backup is then always kept and
    * logged, so the previous version can be restored by hand.
    * @param {TS3Change} change
+   * @returns {Promise<string | null | undefined>} the ETag of the target afterwards (null: absent,
+   *   undefined: unknown), see TPendingS3Change
    */
   async function undoS3Change({ target, backupFileName, originalEtag, expectedEtag, uncertain }) {
     const kept = backupFileName
@@ -2410,18 +2439,23 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         error({
           msg: `[finalize] the database transaction was rolled back, but ${target} is not as the request left it (or its state is unknown): it is left as is${kept}`,
         });
+        return undefined;
       }
-      return;
+      return current; // the previous version
     }
+    /** @type {string | null | undefined} */
+    let after;
     try {
       if (backupFileName) {
-        await copyFileKeepMetadata(
+        const restored = await copyFileKeepMetadata(
           target,
           backupFileName,
           expectedEtag === null ? { IfNoneMatch: "*" } : { IfMatch: expectedEtag }
         );
+        after = restored?.CopyObjectResult?.ETag ?? (await getEtagOrNull(target));
       } else {
         await deleteFromS3IfMatch(target, /** @type {string} */ (expectedEtag));
+        after = null;
       }
     } catch (err) {
       if (backupFileName && isS3NotFoundError(err) && (await getEtagOrNull(backupFileName)) === null) {
@@ -2453,6 +2487,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         `[finalize] removing backup ${backupFileName} failed`
       );
     }
+    return after;
   }
 
   /**
@@ -2467,19 +2502,54 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    */
   function getS3FileNamesReadOrWrittenByBodies(bodies) {
     return bodies.flatMap((body) => {
-      if (body.fileHref) {
-        const filename =
-          body.file !== undefined ? body.file : body.fileHref.split("/").pop();
-        return [
-          getS3FileNameByHref(body.fileHref),
-          `${hrefToKey(body.resource.href)}-${filename}`,
-        ];
-      }
-      if (body.file) {
-        return [`${hrefToKey(body.resource.href)}-${body.file}`];
-      }
-      return [];
+      const destination = getS3DestinationByBody(body);
+      return [
+        ...(body.fileHref ? [getS3FileNameByHref(body.fileHref)] : []),
+        ...(destination ? [destination] : []),
+      ];
     });
+  }
+
+  /**
+   * @param {TMultiPartSingleBodyForFileUploads & Partial<TBodyForFileCopy>} body
+   * @returns {string | undefined} the S3 file the body uploads or copies to
+   */
+  function getS3DestinationByBody(body) {
+    if (body.fileHref) {
+      const filename =
+        body.file !== undefined ? body.file : body.fileHref.split("/").pop();
+      return `${hrefToKey(body.resource.href)}-${filename}`;
+    }
+    if (body.file) {
+      return `${hrefToKey(body.resource.href)}-${body.file}`;
+    }
+    return undefined;
+  }
+
+  /**
+   * Throws a 409 when two bodies of one request write the same S3 file: both would be promoted
+   * as new (or over the same original), so one of them would fail on its condition (or both would
+   * back up the same original), and which one should win is not defined.
+   *
+   * @param {TSriRequest} sriRequest
+   * @param {Array<TMultiPartSingleBodyForFileUploads & Partial<TBodyForFileCopy>>} bodies
+   * @throws {SriError}
+   */
+  function checkDuplicateDestinations(sriRequest, bodies) {
+    const destinations = bodies.map(getS3DestinationByBody).filter((d) => d !== undefined);
+    const duplicates = [...new Set(destinations.filter((d, i) => destinations.indexOf(d) !== i))];
+    if (duplicates.length) {
+      throw new sriRequest.SriError({
+        status: 409,
+        errors: [
+          {
+            code: "file.duplicate",
+            type: "ERROR",
+            message: `The request writes the same file more than once: ${duplicates.join(", ")}`,
+          },
+        ],
+      });
+    }
   }
 
   /**
@@ -2975,6 +3045,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
+          checkDuplicateDestinations(sriRequest, safeBodyJsonArray);
           const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
             routeId,
             tx,
@@ -3122,6 +3193,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           const s3FileNamesToLock =
             getS3FileNamesReadOrWrittenByBodies(safeBodyJsonArray);
           checkS3KeyLengths(sriRequest, s3FileNamesToLock);
+          checkDuplicateDestinations(sriRequest, safeBodyJsonArray);
           const { pendingTx, unlock: unlockS3Objects } = await lockS3Objects(
             routeId,
             tx,
