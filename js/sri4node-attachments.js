@@ -2395,8 +2395,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           r.originalEtag = etag;
           r.backupFileName = getTmpFilename(`backup-${r.filename}`);
           try {
-            await copyFileKeepMetadata(r.backupFileName, r.target);
+            const backup = await copyFileKeepMetadata(r.backupFileName, r.target);
             logBackupCreated(r.target, r.backupFileName);
+            if (etag === undefined) {
+              // HEAD gave 403 (unknown), but the target exists: the promotion must still be
+              // conditional on the backed up state. The copy of a single-part object has its
+              // ETag; for a multipart object it differs, and S3 refuses the promotion (412).
+              r.originalEtag = backup?.CopyObjectResult?.ETag;
+              if (!r.originalEtag && fullPluginConfig.conditionalWrites) {
+                throw new Error(
+                  `[renameAttachmentsToRealNames] the ETag of ${r.target} is unknown: it is not overwritten unconditionally`
+                );
+              }
+            }
           } catch (err) {
             if (etag === undefined && isS3NotFoundError(err)) {
               // HEAD gave 403 (unknown), but the copy proves the target does not exist

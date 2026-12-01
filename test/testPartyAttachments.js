@@ -2196,6 +2196,59 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await getTestBucketObject(leftovers[0]), fs.readFileSync("test/images/orange-boy-icon.png"));
     });
 
+    for (const interfere of [false, true]) {
+      it(`a promotion after a forbidden HEAD (403) is conditional on the backed up state${interfere ? ": a concurrent change is not overwritten" : ""}`, async () => {
+        const resourceHref = await createParty();
+        const resourceKey = resourceHref.split("/").pop();
+        const target = `${resourceKey}-cond-forbidden.png`;
+        const attachmentKey = uuidv4();
+        await uploadFilesAndCheck(httpClient, [
+          { remotefileName: "cond-forbidden.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+        ]);
+        const tmpBefore = new Set(await listTmpObjects());
+        const foreign = fs.readFileSync("test/images/avatar-blue.png");
+
+        let promoted = false;
+        restoreS3 = interceptS3(async (command) => {
+          const name = command.constructor.name;
+          if (name === "HeadObjectCommand" && commandKey(command) === target) {
+            throw s3ForbiddenError();
+          }
+          if (
+            name === "CopyObjectCommand" &&
+            commandKey(command) === target &&
+            String(command.input.CopySource).endsWith("-cond-forbidden.png.tmp") &&
+            !String(command.input.CopySource).includes("-backup-") &&
+            !promoted
+          ) {
+            promoted = true;
+            assert.ok(command.input.IfMatch, "the promotion is not conditional");
+            if (interfere) {
+              await putTestBucketObject(target, foreign);
+            }
+          }
+        });
+        const upload = () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "cond-forbidden.png", localFilename: "test/images/avatar-black.png", attachmentKey, resourceHref },
+          ]);
+        if (interfere) {
+          await captureServerLogsOrThrow(() => expectRequestError(upload, 500, "internal.server.error"));
+        } else {
+          assert.equal((await upload()).status, 200);
+        }
+        restoreS3();
+        restoreS3 = undefined;
+
+        assert.ok(promoted, "the promotion was not intercepted");
+        assert.deepEqual(
+          await getTestBucketObject(target),
+          interfere ? foreign : fs.readFileSync("test/images/avatar-black.png")
+        );
+        await assertNoNewTmpFiles(tmpBefore);
+      });
+    }
+
     for (const existing of [false, true]) {
       it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {
         const resourceHref = await createParty();
