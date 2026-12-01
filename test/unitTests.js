@@ -380,3 +380,49 @@ describe("requireConditionalHeaders (an SDK that silently drops a write conditio
     );
   });
 });
+
+describe("delete with conditionalWrites disabled (DeleteObjects reports errors per object)", () => {
+  const S3 = require("@aws-sdk/client-s3");
+  const sriErrors = [];
+  class SriError extends Error {
+    constructor(obj) {
+      super(obj?.errors?.[0]?.code);
+      Object.assign(this, obj);
+    }
+  }
+  const fakeSri4node = {
+    debug: () => {},
+    error: (e) => sriErrors.push(e),
+    errorToLogObject: (e) => ({ message: e?.message }),
+  };
+
+  it("fails the delete when S3 did not delete the file (instead of reporting success)", async () => {
+    const originalSend = S3.S3Client.prototype.send;
+    const sent = [];
+    S3.S3Client.prototype.send = async function (command) {
+      sent.push(command.constructor.name);
+      if (command.constructor.name === "HeadBucketCommand") return {};
+      if (command.constructor.name === "DeleteObjectsCommand") {
+        return {
+          Deleted: [],
+          Errors: command.input.Delete.Objects.map(({ Key }) => ({ Key, Code: "AccessDenied", Message: "denied" })),
+        };
+      }
+      throw new Error(`unexpected ${command.constructor.name}`);
+    };
+    try {
+      const utils = await sri4nodeAttachments.sri4nodeAttachmentUtilsFactory(
+        { s3bucket: "bucket", s3key: "k", s3secret: "s", endpoint: "http://localhost:1", conditionalWrites: false },
+        fakeSri4node
+      );
+      const route = utils.customRouteForDelete(async () => "a.png", async () => {});
+      // a pg-promise transaction (for the advisory locks), without the finalization plugin
+      const tx = { ctx: {}, any: async () => [] };
+      const sriRequest = { params: { key: "res1", attachmentKey: "k1" }, SriError };
+      await assert.rejects(route.handler(tx, sriRequest, {}, {}), (err) => err.status === 500);
+      assert.ok(sent.includes("DeleteObjectsCommand"));
+    } finally {
+      S3.S3Client.prototype.send = originalSend;
+    }
+  });
+});

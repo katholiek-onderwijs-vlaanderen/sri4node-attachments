@@ -781,9 +781,16 @@ function emulateMissingListBucketPermission() {
     try {
       return await originalSend.call(this, command, ...rest);
     } catch (err) {
-      // a HEAD or GET of a missing object answers 403 without s3:ListBucket
+      // a HEAD or GET of a missing object, and a copy from a missing source, answer 403 without
+      // s3:ListBucket
       const name = command.constructor.name;
-      if ((name === "HeadObjectCommand" || name === "GetObjectCommand") && (err?.$metadata?.httpStatusCode === 404 || err?.name === "NoSuchKey")) {
+      if (
+        (name === "HeadObjectCommand" || name === "GetObjectCommand" || name === "CopyObjectCommand") &&
+        (err?.$metadata?.httpStatusCode === 404 || err?.name === "NoSuchKey" || err?.name === "NotFound")
+      ) {
+        if (name !== "HeadObjectCommand") {
+          throw s3ForbiddenError("AccessDenied");
+        }
         throw s3ForbiddenError();
       }
       throw err;

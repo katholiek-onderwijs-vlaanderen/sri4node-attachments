@@ -1872,9 +1872,10 @@ exports = module.exports = function (httpClient, type) {
       restoreS3 = interceptS3((command) => {
         const name = command.constructor.name;
         const deniedHead = name === "HeadObjectCommand" && commandKey(command) === deniedS3Key;
+        const deniedGet = name === "GetObjectCommand" && commandKey(command) === deniedS3Key;
         const deniedCopySource =
           name === "CopyObjectCommand" && String(command.input?.CopySource ?? "").endsWith(`/${deniedS3Key}`);
-        if (deniedHead || deniedCopySource) {
+        if (deniedHead || deniedGet || deniedCopySource) {
           denied = true;
           throw s3ForbiddenError(deniedHead ? "Forbidden" : "AccessDenied");
         }
@@ -2123,12 +2124,14 @@ exports = module.exports = function (httpClient, type) {
         { remotefileName: "cond-unknown.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
       ]);
       const target = `${resourceKey}-cond-unknown.png`;
-      // HEAD and the probe copy both answer 403: existence and ETag are unknown
+      // HEAD answers 403 and the GET that resolves it fails otherwise: existence and ETag are unknown
       let deleted = false;
       restoreS3 = interceptS3(async (command) => {
         const name = command.constructor.name;
         if (name === "HeadObjectCommand" && commandKey(command) === target) throw s3ForbiddenError();
-        if (name === "CopyObjectCommand" && String(command.input.CopySource).endsWith(`/${target}`)) throw s3ForbiddenError("AccessDenied");
+        if (name === "GetObjectCommand" && commandKey(command) === target) {
+          throw Object.assign(new Error("InternalError"), { name: "InternalError", $fault: "server", $metadata: { httpStatusCode: 500 } });
+        }
         if (name.startsWith("DeleteObject")) {
           const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [command.input?.Key];
           if (keys.includes(target)) deleted = true;

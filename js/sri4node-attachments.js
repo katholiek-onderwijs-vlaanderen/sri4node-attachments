@@ -984,9 +984,11 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * Deletes files from S3, in batches of at most S3_DELETE_MAX_KEYS (the DeleteObjects limit).
    *
    * @param {string[]} filenames
+   * @param {{ throwOnErrors?: boolean }} [options] throwOnErrors: throw when an object could not
+   *   be deleted (instead of only logging it), for a delete whose success matters
    * @returns {Promise<void>}
    */
-  async function deleteFromS3(filenames) {
+  async function deleteFromS3(filenames, { throwOnErrors = false } = {}) {
     const awss3 = getAWSS3Client();
 
     for (const batch of chunkArray(filenames, S3_DELETE_MAX_KEYS)) {
@@ -1002,9 +1004,17 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       // DeleteObjects does not fail when single keys could not be deleted: log them, otherwise
       // the files are left behind unnoticed
       if (result.Errors?.length) {
+        const errors = result.Errors.map(({ Key, Code, Message }) => ({ Key, Code, Message }));
+        if (throwOnErrors) {
+          // certainly not deleted (S3 reports it per object)
+          throw Object.assign(
+            new Error(`[deleteFromS3] ${errors.map((e) => `${e.Key}: ${e.Code}`).join(", ")}`),
+            { notExecuted: true, errors }
+          );
+        }
         error({
           msg: `[deleteFromS3] ${result.Errors.length} object(s) could not be deleted and are left behind`,
-          errors: result.Errors.map(({ Key, Code, Message }) => ({ Key, Code, Message })),
+          errors,
         });
       }
     }
@@ -1170,7 +1180,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    */
   async function deleteFromS3IfMatch(s3filename, etag) {
     if (!fullPluginConfig.conditionalWrites) {
-      await deleteFromS3([s3filename]);
+      await deleteFromS3([s3filename], { throwOnErrors: true });
       return;
     }
     const awss3 = getAWSS3Client();
@@ -1447,7 +1457,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         await deleteFromS3IfMatch(remoteFilename, etag);
       } else if (etag === undefined) {
         // conditional writes disabled
-        await deleteFromS3([remoteFilename]);
+        await deleteFromS3([remoteFilename], { throwOnErrors: true });
       }
       // null: known to be absent, nothing to delete (a delete could remove a file someone else
       // created in the meantime)
@@ -1455,7 +1465,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         change.uncertain = false;
       }
     } catch (err) {
-      if (change && isS3WriteCertainlyRefused(err)) {
+      if (change && (isS3WriteCertainlyRefused(err) || err?.notExecuted)) {
         change.uncertain = false; // certainly not executed
       }
       throw deleteFailed(err);
@@ -2169,50 +2179,21 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       }
       if (err?.$metadata?.httpStatusCode === 403 || err?.name === "Forbidden") {
         // ambiguous: without s3:ListBucket a missing object gives 403 as well (see headEtag)
-        const exists = await probeExistenceByCopy(s3filename);
-        if (exists === false) {
-          return null;
-        }
-        return exists ? await getEtagByGet(s3filename) : undefined;
+        return await getEtagByGet(s3filename);
       }
       return undefined;
     }
   }
 
   /**
-   * Resolves an ambiguous HEAD (403) by copying the object to a temporary probe object: a
-   * successful copy proves it exists, a 404 (NoSuchKey) proves it does not. Anything else stays
-   * unknown. The ETag of the probe is not the one of the object (e.g. for a multipart object).
+   * Returns the ETag of an object by a GET of its first byte, used when its HEAD is forbidden.
+   * Without s3:ListBucket, S3 answers 403 for a missing object (to a HEAD, a GET and the source of
+   * a copy alike), so a 403 is taken as absent: the object is missing, or the app can not read it
+   * (then it can not back it up either). That is safe for the callers: with conditionalWrites a
+   * new file is only created when absent (If-None-Match: *), and an undo is conditional as well.
    * @param {string} s3filename
-   * @returns {Promise<boolean | undefined>}
-   */
-  async function probeExistenceByCopy(s3filename) {
-    const probeFileName = getTmpFilename(`probe-${s3filename}`);
-    try {
-      await copyFileKeepMetadata(probeFileName, s3filename);
-      await deleteFromS3Logged(
-        [probeFileName],
-        `[getEtagOrNull] removing probe ${probeFileName} failed`
-      );
-      return true;
-    } catch (err) {
-      if (isS3NotFoundError(err)) {
-        return false;
-      }
-      // the copy may have been executed anyway
-      await deleteFromS3Logged(
-        [probeFileName],
-        `[getEtagOrNull] removing probe ${probeFileName} failed`
-      );
-      return undefined;
-    }
-  }
-
-  /**
-   * Returns the ETag of an existing object by a GET of its first byte (used when its HEAD is
-   * forbidden), undefined when unknown (e.g. the GET is forbidden as well).
-   * @param {string} s3filename
-   * @returns {Promise<string | undefined>}
+   * @returns {Promise<string | null | undefined>} the ETag, null: absent (or not readable),
+   *   undefined: unknown
    */
   async function getEtagByGet(s3filename) {
     const awss3 = getAWSS3Client();
@@ -2221,7 +2202,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         new S3.GetObjectCommand({ Bucket: fullPluginConfig.s3bucket, Key: s3filename, Range })
       );
       /** @type {any} */ (res.Body)?.destroy?.();
-      return res.ETag;
+      return /** @type {string} */ (res.ETag);
     };
     try {
       try {
@@ -2234,6 +2215,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         throw err;
       }
     } catch (err) {
+      if (
+        isS3NotFoundError(err) ||
+        err?.$metadata?.httpStatusCode === 403 ||
+        err?.name === "AccessDenied"
+      ) {
+        debug(`[getEtagByGet] ${s3filename} is absent (or not readable): ${err?.name}`);
+        return null;
+      }
       debug(`[getEtagByGet] the ETag of ${s3filename} is unknown: ${err?.name}`);
       return undefined;
     }
@@ -2468,33 +2457,30 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       //    otherwise a rollback would remove it as a new file and the original would be lost.
       await settleAllOrThrow(
         renames.map(async (r) => {
-          const etag = await headEtag(r.target);
+          // a 403 on the HEAD (without s3:ListBucket) is resolved by a GET, see getEtagOrNull
+          const etag = await getEtagOrNull(r.target);
           if (etag === null) {
+            // new (the promotion is conditional on that, If-None-Match: *)
             return;
+          }
+          if (etag === undefined) {
+            throw new Error(
+              `[renameAttachmentsToRealNames] the state of ${r.target} on S3 is unknown: it is not overwritten`
+            );
           }
           r.originalEtag = etag;
           r.backupFileName = getTmpFilename(`backup-${r.filename}`);
           try {
             await copyFileKeepMetadata(r.backupFileName, r.target);
             logBackupCreated(r.target, r.backupFileName);
-            if (etag === undefined) {
-              // HEAD gave 403 (unknown), but the target exists: the promotion must still be
-              // conditional on the backed up state (the ETag of the backup is not the one of the
-              // target, e.g. for a multipart object)
-              r.originalEtag = await getEtagByGet(r.target);
-              if (!r.originalEtag && fullPluginConfig.conditionalWrites) {
-                throw new Error(
-                  `[renameAttachmentsToRealNames] the ETag of ${r.target} is unknown: it is not overwritten unconditionally`
-                );
-              }
-            }
           } catch (err) {
-            if (etag === undefined && isS3NotFoundError(err)) {
-              // HEAD gave 403 (unknown), but the copy proves the target does not exist
+            if (isS3NotFoundError(err)) {
+              // gone in the meantime: new after all
               r.backupFileName = undefined;
+              r.originalEtag = undefined;
               return;
             }
-            // e.g. a 403: existence is unknown or there is no backup, so do not overwrite
+            // e.g. a 403: there is no backup, so do not overwrite
             throw err;
           }
           r.existed = true;
