@@ -5,11 +5,12 @@
 - cleanup of temp S3 files in case of errors (also when one of several copies fails)
 - a failing rename of uploaded/copied files is undone: already renamed new files are removed and overwritten files are restored (also when S3 reported an error for a copy that was executed anyway)
 - writes and deletes of the same S3 files by concurrent requests are serialized (PostgreSQL advisory locks), so a rollback never deletes or overwrites the files of another request, and the unique filename check can not be bypassed by concurrent requests
+- requires @aws-sdk/client-s3 and @aws-sdk/lib-storage >= 3.1178.0 (conditional writes)
 - requires sri4node >= v2.3.50 and sri4node-security-api >= v2.3.13 (see README)
 - S3 changes are undone when the database transaction is rolled back after the handler (dryRun, client abort, failing batch), and the files stay locked until that is done: add `attachments.plugin` to `sriConfig.plugins` (see README)
 - a client abort during a download results in a 499 (debug logging only) instead of a 500 error, S3 read errors during a download are still reported as 500
 - every backup of an overwritten or deleted file is logged as soon as it is made, before the file is changed (recoverable by hand after a crash), and after a lost fence connection a rollback keeps the backups instead of undoing (see README for the known residual risks)
-- writes to attachment files (promotion, delete and the undo after a rollback) are conditional S3 requests (`If-Match` / `If-None-Match`), so they never overwrite or remove content changed by someone else in the meantime, also not when S3 executes them late: new option `conditionalWrites` (default true, needs AWS S3 and s3:GetObject)
+- writes to attachment files (promotion, delete and the undo after a rollback) are conditional S3 requests (`If-Match` / `If-None-Match`), so they never overwrite or remove content changed by someone else in the meantime, also not when S3 executes them late: new option `conditionalWrites` (default true, needs AWS S3 and s3:GetObject); a request whose condition is not sent by the installed SDK fails instead of writing unconditionally
 - removed unused @aws-sdk/s3-presigned-post dependency
 - removed obsolete and unused customRouteForPreSignedUpload function
 - fixed ambiguous customRouteForDownload url pattern, side effect is that uuid-like names (36 hex/dash characters, any case, since Express routing is case-insensitive) are no longer downloadable by name

@@ -2115,6 +2115,35 @@ exports = module.exports = function (httpClient, type) {
       assert.deepEqual(await getTestBucketObject(target), foreign, "the file of someone else was removed");
     });
 
+    it("a delete is refused when the state of the file can not be established (no unconditional delete)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-unknown.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-cond-unknown.png`;
+      // HEAD and the probe copy both answer 403: existence and ETag are unknown
+      let deleted = false;
+      restoreS3 = interceptS3(async (command) => {
+        const name = command.constructor.name;
+        if (name === "HeadObjectCommand" && commandKey(command) === target) throw s3ForbiddenError();
+        if (name === "CopyObjectCommand" && String(command.input.CopySource).endsWith(`/${target}`)) throw s3ForbiddenError("AccessDenied");
+        if (name.startsWith("DeleteObject")) {
+          const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [command.input?.Key];
+          if (keys.includes(target)) deleted = true;
+        }
+      });
+      await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+      });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.ok(!deleted, "a delete was sent for a file in an unknown state");
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
     for (const existing of [false, true]) {
       it(`a failed promotion does not undo a ${existing ? "change" : "file"} written by someone else (unknown outcome)`, async () => {
         const resourceHref = await createParty();

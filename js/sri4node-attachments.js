@@ -546,6 +546,38 @@ function getSafeFilename(filename) {
   }
 }
 
+/** the HTTP headers of the write conditions (see conditionalWrites), by input member */
+const CONDITIONAL_HEADERS = /** @type {const} */ ({
+  IfMatch: "if-match",
+  IfNoneMatch: "if-none-match",
+});
+
+/**
+ * Makes an S3 client refuse to send a request whose write condition is not in the serialized
+ * request. A version of @aws-sdk/client-s3 that does not know a condition member (e.g. If-Match
+ * on CopyObject) silently leaves it out: the write would then be unconditional. Checked on every
+ * request, so it does not depend on which version is installed (or deduplicated) by the app.
+ * @param {any} client an S3Client
+ */
+function requireConditionalHeaders(client) {
+  client.middlewareStack.add(
+    (next) => async (args) => {
+      const headers = Object.fromEntries(
+        Object.entries(args.request?.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v])
+      );
+      for (const [member, header] of Object.entries(CONDITIONAL_HEADERS)) {
+        if (args.input?.[member] !== undefined && headers[header] === undefined) {
+          throw new Error(
+            `[sri4node-attachments] the installed @aws-sdk/client-s3 does not send ${member} for this command: upgrade it, or disable conditionalWrites`
+          );
+        }
+      }
+      return next(args);
+    },
+    { step: "build", name: "sri4nodeAttachmentsRequireConditionalHeaders", priority: "low" }
+  );
+}
+
 /**
  * @typedef {import('sri4node')} TSri4Node
  * @typedef {import('sri4node').TSriConfig} TSriConfig
@@ -701,6 +733,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         credentials,
         forcePathStyle: true, // IMPORTANT cfr. https://qubyte.codes/blog/tip-connecting-to-localstack-s3-using-the-javascript-aws-sdk-v3
       });
+      requireConditionalHeaders(awss3client);
     }
     return awss3client;
   }
@@ -1341,10 +1374,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     // is executed by S3 later then can not remove newer content of another request
     /** @type {string | null | undefined} */
     let etag;
-    try {
-      etag = fullPluginConfig.conditionalWrites ? await headEtag(remoteFilename) : undefined;
-    } catch (err) {
-      throw deleteFailed(err);
+    if (fullPluginConfig.conditionalWrites) {
+      // a 403 (without s3:ListBucket) is resolved by a probe copy, see getEtagOrNull
+      etag = await getEtagOrNull(remoteFilename);
+      if (etag === undefined) {
+        // an unconditional delete could remove a file someone else created in the meantime
+        throw deleteFailed(new Error(`the state of ${remoteFilename} on S3 is unknown`));
+      }
     }
     /** @type {string | undefined} */
     let backupFileName;
@@ -1378,7 +1414,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       if (etag) {
         await deleteFromS3IfMatch(remoteFilename, etag);
       } else if (etag === undefined) {
-        // unknown (e.g. a 403 without s3:ListBucket, or conditional writes disabled)
+        // conditional writes disabled
         await deleteFromS3([remoteFilename]);
       }
       // null: known to be absent, nothing to delete (a delete could remove a file someone else

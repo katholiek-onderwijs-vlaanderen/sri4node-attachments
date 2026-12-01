@@ -295,3 +295,69 @@ describe("finalization of S3 changes after the database transaction", () => {
     });
   });
 });
+
+describe("requireConditionalHeaders (an SDK that silently drops a write condition)", () => {
+  const S3 = require("@aws-sdk/client-s3");
+  const requireConditionalHeaders = sri4nodeAttachments.__get__("requireConditionalHeaders");
+
+  /** a client that never reaches the network; stripHeader emulates an SDK without the member */
+  function guardedClient(stripHeader) {
+    const client = new S3.S3Client({
+      region: "eu-west-1",
+      endpoint: "http://localhost:1",
+      forcePathStyle: true,
+      maxAttempts: 1,
+      credentials: { accessKeyId: "x", secretAccessKey: "y" },
+    });
+    requireConditionalHeaders(client);
+    if (stripHeader) {
+      client.middlewareStack.add(
+        (next) => async (args) => {
+          Object.keys(args.request.headers)
+            .filter((h) => h.toLowerCase() === stripHeader)
+            .forEach((h) => delete args.request.headers[h]);
+          return next(args);
+        },
+        { step: "build", priority: "high", name: "stripConditionHeader" }
+      );
+    }
+    client.middlewareStack.add(
+      () => async () => {
+        throw new Error("reached the network");
+      },
+      { step: "finalizeRequest", priority: "low", name: "stopBeforeNetwork" }
+    );
+    return client;
+  }
+
+  /**
+   * Runs the middleware of the command like client.send, but without S3Client.prototype.send:
+   * the tests emulate the conditions there for s3mock (see emulateConditionalWrites).
+   */
+  function send(client, command) {
+    return command.resolveMiddleware(client.middlewareStack, client.config, {})({ input: command.input });
+  }
+
+  const commands = [
+    ["CopyObject with If-Match", "if-match", () => new S3.CopyObjectCommand({ Bucket: "b", Key: "t", CopySource: "/b/s", IfMatch: '"etag"' })],
+    ["CopyObject with If-None-Match", "if-none-match", () => new S3.CopyObjectCommand({ Bucket: "b", Key: "t", CopySource: "/b/s", IfNoneMatch: "*" })],
+    ["DeleteObject with If-Match", "if-match", () => new S3.DeleteObjectCommand({ Bucket: "b", Key: "t", IfMatch: '"etag"' })],
+  ];
+
+  commands.forEach(([name, header, command]) => {
+    it(`refuses ${name} when the header is not sent`, async () => {
+      await assert.rejects(send(guardedClient(header), command()), /does not send If(None)?Match/);
+    });
+
+    it(`sends ${name} when the header is present`, async () => {
+      await assert.rejects(send(guardedClient(), command()), /reached the network/);
+    });
+  });
+
+  it("does not interfere with requests without a condition", async () => {
+    await assert.rejects(
+      send(guardedClient("if-match"), new S3.DeleteObjectCommand({ Bucket: "b", Key: "t" })),
+      /reached the network/
+    );
+  });
+});
