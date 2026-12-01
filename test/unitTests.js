@@ -259,6 +259,11 @@ describe("finalization of S3 changes after the database transaction", () => {
     leaveB();
     await finalized;
     assert.deepEqual(log, ["rollback b start", "rollback b end", "rollback a start", "rollback a end"]);
+    // a request that starts after the finalization gets the closed entry, not a new one
+    const getPendingTx = sri4nodeAttachments.__get__("getPendingTx");
+    const again = await getPendingTx({ fenceDb: { connect: async () => assert.fail("a new fence connection") } }, tx);
+    assert.equal(again, pending);
+    assert.throws(() => enterS3Work(again), /already being finalized/);
   });
 
   it("refuses a transaction without pg-promise context, without taking a fence connection", async () => {
@@ -446,7 +451,7 @@ describe("delete with conditionalWrites disabled (DeleteObjects reports errors p
   });
 });
 
-describe("delete without s3:ListBucket, conditionalWrites disabled, plugin installed", () => {
+describe("delete of a file that HEAD and GET answer with 403, plugin installed", () => {
   const S3 = require("@aws-sdk/client-s3");
   const attachmentsPlugin = sri4nodeAttachments.__get__("attachmentsPlugin");
   const finalizeTx = sri4nodeAttachments.__get__("finalizeTx");
@@ -460,7 +465,7 @@ describe("delete without s3:ListBucket, conditionalWrites disabled, plugin insta
   const forbidden = () =>
     Object.assign(new Error("AccessDenied"), { name: "AccessDenied", $fault: "client", $metadata: { httpStatusCode: 403 } });
 
-  it("deletes a file that is already missing (403 on HEAD, GET and copy) without failing", async () => {
+  it("is refused: missing (without s3:ListBucket) or not readable, so it can not be backed up", async () => {
     const originalSend = S3.S3Client.prototype.send;
     const sent = [];
     S3.S3Client.prototype.send = async function (command) {
@@ -486,10 +491,9 @@ describe("delete without s3:ListBucket, conditionalWrites disabled, plugin insta
         $config: { pgp: () => ({ connect: async () => fenceConnection, $pool: { end: async () => {} } }) },
       });
       const sriRequest = { params: { key: "res1", attachmentKey: "k1" }, SriError };
-      const res = await route.handler(tx, sriRequest, {}, {});
-      assert.equal(res.status, 204);
-      assert.ok(sent.includes("DeleteObjectsCommand"), "no delete was sent");
-      assert.ok(!sent.includes("CopyObjectCommand"), "a backup of a missing file was attempted");
+      await assert.rejects(route.handler(tx, sriRequest, {}, {}), (err) => err.status === 500);
+      assert.ok(!sent.includes("DeleteObjectsCommand"), "a file without backup was deleted");
+      assert.ok(!sent.includes("CopyObjectCommand"), "a backup of a forbidden file was attempted");
     } finally {
       S3.S3Client.prototype.send = originalSend;
       Object.assign(tx.ctx, { finish: new Date(), success: true });

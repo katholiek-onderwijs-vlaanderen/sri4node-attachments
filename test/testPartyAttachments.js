@@ -2409,7 +2409,7 @@ exports = module.exports = function (httpClient, type) {
       assert.ok(!allLogs.includes(`${target} was changed by someone else`), "a concurrent change is blamed");
     });
 
-    it("a delete of a file that is not readable (403 on HEAD and GET) still deletes it", async () => {
+    it("a delete of a file that is not readable (403 on HEAD and GET) is refused: it can not be backed up", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();
       const attachmentKey = uuidv4();
@@ -2423,11 +2423,13 @@ exports = module.exports = function (httpClient, type) {
           throw s3ForbiddenError(name === "HeadObjectCommand" ? "Forbidden" : "AccessDenied");
         }
       });
-      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+      await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+      });
       restoreS3();
       restoreS3 = undefined;
-      assert.equal(res.status, 204);
-      assert.deepEqual(await listObjectsWithPrefix(target), [], "the file was left behind");
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"), "the file was deleted without backup");
     });
 
     it("a promotion with an unknown outcome is undone also when the HEAD is forbidden", async () => {

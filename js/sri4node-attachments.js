@@ -480,7 +480,9 @@ async function finalizeTxContext(rootCtx, trigger) {
         );
       }
     } finally {
-      pendingS3ChangesByTx.delete(rootCtx);
+      // the entry is kept (closed, see enterS3Work): a request of the same transaction that
+      // starts after the finalization is refused instead of getting a new, unfinalized entry.
+      // The WeakMap releases it with the transaction context.
       pending.stopWatchingFence?.();
       try {
         if (pending.fenceLost) {
@@ -1472,6 +1474,15 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       // an unconditional delete could remove a file someone else created in the meantime
       throw deleteFailed(new Error(`the state of ${remoteFilename} on S3 is unknown`));
     }
+    if (state === FORBIDDEN && pendingTx) {
+      // missing (without s3:ListBucket) or not readable: it can not be backed up, so a delete
+      // could not be undone when the database transaction is rolled back
+      throw deleteFailed(
+        new Error(
+          `${remoteFilename} is missing or not readable (403): it is not deleted, as it can not be backed up (grant s3:ListBucket to tell a missing file apart)`
+        )
+      );
+    }
     /** @type {string | undefined} */
     let backupFileName;
     /** @type {TS3Change | undefined} */
@@ -1514,9 +1525,9 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       if (typeof state === "string") {
         await deleteFromS3IfMatch(remoteFilename, state);
       } else if (state !== null) {
-        // FORBIDDEN: most likely missing (without s3:ListBucket), but it may exist and not be
-        // readable; deleted anyway (no-op when missing) so it is not left behind. It has no
-        // backup, so a rollback can not restore it.
+        // FORBIDDEN (only without the plugin, see above): most likely missing (without
+        // s3:ListBucket), but it may exist and not be readable; deleted anyway (no-op when
+        // missing) so it is not left behind
         // undefined: conditional writes are disabled
         if (state === FORBIDDEN) {
           debug(`[handleFileDelete] ${remoteFilename} is missing or not readable: deleted without backup`);
