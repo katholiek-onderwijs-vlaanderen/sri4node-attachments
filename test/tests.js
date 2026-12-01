@@ -16,7 +16,10 @@ const httpClientMod = require("./httpClient.js");
 const httpClient = httpClientMod.httpClientFactory(base);
 
 const { info, error } = require("../js/common");
-const { uploadFilesAndCheck, deleteAttachmentAndVerify } = require("./common");
+const { uploadFilesAndCheck, deleteAttachmentAndVerify, emulateConditionalWrites } = require("./common");
+
+// s3mock does not support the conditional writes of AWS S3 (see conditionalWrites)
+emulateConditionalWrites();
 
 let serverStarted = false;
 

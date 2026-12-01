@@ -179,6 +179,18 @@ describe("finalization of S3 changes after the database transaction", () => {
     assert.deepEqual(fenceLog, ["done(kill)"]);
   });
 
+  it("still undoes conditional changes when the fence connection was lost (S3 checks the state itself)", async () => {
+    const log = [];
+    const tx = rolledBack();
+    const conditional = { ...recordingChange("conditional", log), conditional: true };
+    const fenceLog = registerPending(tx, [conditional, recordingChange("plain", log)], { fenceLost: true });
+    await finalizeTx(tx, "afterRequest");
+    assert.equal(log.length, 3);
+    assert.match(log[0], /^unknown plain .*fence connection was lost/);
+    assert.deepEqual(log.slice(1), ["rollback conditional start", "rollback conditional end"]);
+    assert.deepEqual(fenceLog, ["done(kill)"]);
+  });
+
   it("keeps the backups instead of undoing when the fence connection does not answer", async () => {
     const log = [];
     const tx = rolledBack();

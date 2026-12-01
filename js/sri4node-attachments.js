@@ -157,7 +157,10 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  *   onCommit: () => Promise<void>,
  *   onRollback: () => Promise<void>,
  *   onUnknown: (situation: string) => void,
+ *   conditional?: boolean,
  * } } TPendingS3Change
+ *  conditional: the undo is a conditional S3 write (S3 itself refuses it when the file was
+ *  changed by someone else), so it is safe without the fence as well
  * @typedef { { fenceDb: any } } TFinalizationState
  * @typedef { {
  *   fenceConnection: any,
@@ -394,18 +397,20 @@ async function finalizeTxContext(rootCtx, trigger) {
     try {
       if (outcome === "commit") {
         await Promise.all(pending.changes.map((c) => c.onCommit()));
-      } else if (outcome === "rollback" && !(await isFenceIntact(pending))) {
-        // others may have changed the files since: an undo could overwrite their changes
-        pending.changes.forEach((c) =>
-          c.onUnknown(
-            "the database transaction was rolled back, but the fence connection was lost (other requests may have changed the file since)"
-          )
-        );
       } else if (outcome === "rollback") {
+        // without the fence others may have changed the files since: only a conditional undo
+        // can not overwrite their changes
+        const fenceIntact = await isFenceIntact(pending);
         // one at a time in reverse order: the same file can have been changed more than once
         for (const change of [...pending.changes].reverse()) {
-          // eslint-disable-next-line no-await-in-loop
-          await change.onRollback();
+          if (fenceIntact || change.conditional) {
+            // eslint-disable-next-line no-await-in-loop
+            await change.onRollback();
+          } else {
+            change.onUnknown(
+              "the database transaction was rolled back, but the fence connection was lost (other requests may have changed the file since)"
+            );
+          }
         }
       } else {
         pending.changes.forEach((c) =>
@@ -567,6 +572,7 @@ function getSafeFilename(filename) {
  *    handleMultipleUploadsTogether?: boolean,
  *    uploadInSequence?: boolean,
  *    checkFileExistence?: boolean,
+ *    conditionalWrites?: boolean,
  *    security?: { plugin?: any, abilityPrepend: string, abilityAppend: string },
  * } } TSri4NodeAttachmentUtilsConfig
  *
@@ -639,6 +645,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     handleMultipleUploadsTogether: false,
     checkFileExistence: true,
     uploadInSequence: false,
+    conditionalWrites: true,
     ...pluginConfig,
   };
 
@@ -1050,13 +1057,29 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
+   * @typedef { { IfMatch?: string, IfNoneMatch?: '*' } } TS3WriteCondition
+   *  a condition on the current state of the destination, evaluated atomically by S3 (412
+   *  Precondition Failed otherwise, see isS3ConditionFailedError)
+   */
+
+  /**
+   * The condition to send, or none when conditional writes are disabled (see conditionalWrites).
+   * @param {TS3WriteCondition | undefined} condition
+   * @returns {TS3WriteCondition}
+   */
+  function writeCondition(condition) {
+    return fullPluginConfig.conditionalWrites && condition ? condition : {};
+  }
+
+  /**
    *
    * @param {string} destinationFileName
    * @param {string} sourceFileName
    * @param {string} attachmentKey
+   * @param {TS3WriteCondition} [condition]
    * @returns {Promise<S3.CopyObjectCommandOutput>}
    */
-  async function copyFile(destinationFileName, sourceFileName, attachmentKey) {
+  async function copyFile(destinationFileName, sourceFileName, attachmentKey, condition) {
     const awss3 = getAWSS3Client();
     const params = {
       Bucket: fullPluginConfig.s3bucket,
@@ -1066,6 +1089,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       MetadataDirective: "REPLACE",
       TaggingDirective: "COPY",
       Metadata: { attachmentkey: attachmentKey },
+      ...writeCondition(condition),
     };
 
     return await awss3.send(new S3.CopyObjectCommand(params));
@@ -1076,8 +1100,9 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    *
    * @param {string} destinationFileName
    * @param {string} sourceFileName
+   * @param {TS3WriteCondition} [condition]
    */
-  async function copyFileKeepMetadata(destinationFileName, sourceFileName) {
+  async function copyFileKeepMetadata(destinationFileName, sourceFileName, condition) {
     const awss3 = getAWSS3Client();
     return await awss3.send(
       new S3.CopyObjectCommand({
@@ -1087,7 +1112,43 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         CopySource: encodeURI(`/${fullPluginConfig.s3bucket}/${sourceFileName}`),
         MetadataDirective: "COPY",
         TaggingDirective: "COPY",
+        ...writeCondition(condition),
       })
+    );
+  }
+
+  /**
+   * Deletes one file on S3, only when it still has the given ETag (when conditional writes are
+   * enabled, see conditionalWrites).
+   * @param {string} s3filename
+   * @param {string} etag
+   */
+  async function deleteFromS3IfMatch(s3filename, etag) {
+    if (!fullPluginConfig.conditionalWrites) {
+      await deleteFromS3([s3filename]);
+      return;
+    }
+    const awss3 = getAWSS3Client();
+    await awss3.send(
+      new S3.DeleteObjectCommand({
+        Bucket: fullPluginConfig.s3bucket,
+        Key: s3filename,
+        IfMatch: etag,
+      })
+    );
+  }
+
+  /**
+   * Is this an S3 error that proves a conditional write was not executed? 412: the condition does
+   * not hold, 409: a concurrent conditional write on the same object.
+   * @param {any} err
+   * @returns {boolean}
+   */
+  function isS3ConditionFailedError(err) {
+    return (
+      [409, 412].includes(err?.$metadata?.httpStatusCode) ||
+      err?.name === "PreconditionFailed" ||
+      err?.name === "ConditionalRequestConflict"
     );
   }
 
@@ -1106,7 +1167,8 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
   }
 
   /**
-   * Checks if a file exists on S3. Unlike getFileMeta, unexpected errors are thrown.
+   * Returns the ETag of a file on S3 (so whether it exists). Unlike getFileMeta, unexpected errors
+   * are thrown.
    *
    * A 403 does not tell whether the object exists: without the s3:ListBucket permission S3
    * answers a HEAD of a missing object with 403 instead of 404, but an existing object that
@@ -1114,15 +1176,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * must establish existence otherwise.
    *
    * @param {string} s3filename
-   * @returns {Promise<boolean | undefined>} true: exists, false: does not exist, undefined: unknown
+   * @returns {Promise<string | null | undefined>} the ETag, null: does not exist, undefined: unknown
    */
-  async function existsOnS3(s3filename) {
+  async function headEtag(s3filename) {
     try {
-      await headFromS3(s3filename);
-      return true;
+      return /** @type {string} */ ((await headFromS3(s3filename)).ETag);
     } catch (err) {
       if (isS3NotFoundError(err)) {
-        return false;
+        return null;
       }
       if (
         err?.$metadata?.httpStatusCode === 403 ||
@@ -1276,11 +1337,20 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       });
     };
 
+    // the delete is conditional on this ETag: a delete that reports an error (e.g. a timeout) and
+    // is executed by S3 later then can not remove newer content of another request
+    /** @type {string | null | undefined} */
+    let etag;
+    try {
+      etag = fullPluginConfig.conditionalWrites ? await headEtag(remoteFilename) : undefined;
+    } catch (err) {
+      throw deleteFailed(err);
+    }
     /** @type {string | undefined} */
     let backupFileName;
     /** @type {TS3Change | undefined} */
     let change;
-    if (pendingTx) {
+    if (pendingTx && etag !== null) {
       backupFileName = getTmpFilename(`backup-${filename}`);
       try {
         await copyFileKeepMetadata(backupFileName, remoteFilename);
@@ -1305,11 +1375,18 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
 
     debug(`Deleting file ${remoteFilename}`);
     try {
-      await deleteFromS3([remoteFilename]);
+      if (etag) {
+        await deleteFromS3IfMatch(remoteFilename, etag);
+      } else {
+        await deleteFromS3([remoteFilename]);
+      }
       if (change) {
         change.uncertain = false;
       }
     } catch (err) {
+      if (change && isS3ConditionFailedError(err)) {
+        change.uncertain = false; // certainly not executed
+      }
       throw deleteFailed(err);
     }
   }
@@ -2072,6 +2149,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         }
       },
       onRollback: () => undoS3Change(change),
+      conditional: fullPluginConfig.conditionalWrites,
       onUnknown: (situation) =>
         error({
           msg: `[finalize] ${situation}: ${change.target} is left as is${
@@ -2088,6 +2166,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * the backup, or removes it when it was new. The fence (see attachmentsPlugin) is still held,
    * so nobody else changed the target in the meantime; the target is only changed when it is
    * still as this change left it (otherwise the change did not happen, e.g. a failed delete).
+   *
+   * With conditional writes (see conditionalWrites) S3 itself checks that the target is still as
+   * this change left it while undoing, so the undo can never overwrite or remove the content of
+   * another request (also not when the fence was lost, or between the check and the undo).
    *
    * For an uncertain change (it reported an error, e.g. a timeout) S3 may still execute it after
    * this undo, e.g. a late delete removes the restored file. Its backup is then always kept and
@@ -2123,11 +2205,21 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     }
     try {
       if (backupFileName) {
-        await copyFileKeepMetadata(target, backupFileName);
+        await copyFileKeepMetadata(
+          target,
+          backupFileName,
+          expectedEtag === null ? { IfNoneMatch: "*" } : { IfMatch: expectedEtag }
+        );
       } else {
-        await deleteFromS3([target]);
+        await deleteFromS3IfMatch(target, /** @type {string} */ (expectedEtag));
       }
     } catch (err) {
+      if (isS3ConditionFailedError(err) || isS3NotFoundError(err)) {
+        error({
+          msg: `[finalize] the database transaction was rolled back, but ${target} was changed by someone else in the meantime: it is left as is${kept}`,
+        });
+        return;
+      }
       error({
         msg: `[finalize] undoing the change of ${target} after the rollback of the database transaction failed${kept}`,
         error: errorToLogObject(err),
@@ -2211,6 +2303,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    *   backupConfirmed: boolean,
    *   copyAttempted: boolean,
    *   copyConfirmed: boolean,
+   *   originalEtag?: string,
    *   etag?: string,
    * }} TRename
    */
@@ -2245,16 +2338,17 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
       //    otherwise a rollback would remove it as a new file and the original would be lost.
       await settleAllOrThrow(
         renames.map(async (r) => {
-          const exists = await existsOnS3(r.target);
-          if (exists === false) {
+          const etag = await headEtag(r.target);
+          if (etag === null) {
             return;
           }
+          r.originalEtag = etag;
           r.backupFileName = getTmpFilename(`backup-${r.filename}`);
           try {
             await copyFileKeepMetadata(r.backupFileName, r.target);
             logBackupCreated(r.target, r.backupFileName);
           } catch (err) {
-            if (exists === undefined && isS3NotFoundError(err)) {
+            if (etag === undefined && isS3NotFoundError(err)) {
               // HEAD gave 403 (unknown), but the copy proves the target does not exist
               r.backupFileName = undefined;
               return;
@@ -2271,7 +2365,25 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         renames.map(async (r) => {
           debug(`Rename ${r.tmpFileName} to ${r.target}`);
           r.copyAttempted = true;
-          const result = await copyFile(r.target, r.tmpFileName, r.attachmentKey);
+          // conditional on the state the backup was taken from: a copy that reports an error and
+          // is executed by S3 later can then not overwrite newer content of another request
+          /** @type {TS3WriteCondition | undefined} */
+          let condition;
+          if (!r.existed) {
+            condition = { IfNoneMatch: "*" };
+          } else if (r.originalEtag) {
+            condition = { IfMatch: r.originalEtag };
+          }
+          let result;
+          try {
+            result = await copyFile(r.target, r.tmpFileName, r.attachmentKey, condition);
+          } catch (err) {
+            if (condition && isS3ConditionFailedError(err)) {
+              // certainly not executed: the target is not ours to undo
+              r.copyAttempted = false;
+            }
+            throw err;
+          }
           r.copyConfirmed = true;
           r.etag = result?.CopyObjectResult?.ETag;
         })
@@ -2338,7 +2450,10 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     const uncertain = attempted.filter((r) => !r.copyConfirmed);
     // a copy is only attempted after all backups were confirmed, so an existing target always
     // has a confirmed backup here
-    const toDelete = attempted.filter((r) => !r.existed).map((r) => r.target);
+    const newTargets = attempted.filter((r) => !r.existed);
+    // a confirmed copy is undone conditionally on its own result (see conditionalWrites)
+    const toDeleteIfMatch = newTargets.filter((r) => r.copyConfirmed && r.etag);
+    const toDelete = newTargets.filter((r) => !toDeleteIfMatch.includes(r)).map((r) => r.target);
     const toRestore = attempted.filter((r) => r.existed && r.backupConfirmed);
     const backupsToRemove = renames
       .filter((r) => r.backupFileName && !toRestore.includes(r))
@@ -2352,7 +2467,11 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
     await Promise.all(
       toRestore.map(async (r) => {
         try {
-          await copyFileKeepMetadata(r.target, r.backupFileName);
+          await copyFileKeepMetadata(
+            r.target,
+            r.backupFileName,
+            r.copyConfirmed && r.etag ? { IfMatch: r.etag } : undefined
+          );
         } catch (err) {
           error({
             msg: `[undoRenames] restoring ${r.target} failed, the original file is kept as ${r.backupFileName}`,
@@ -2365,6 +2484,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         } else {
           error({
             msg: `[undoRenames] ${r.target} was restored, but the failed copy to it may still be executed by S3 and overwrite it: the original file is kept as ${r.backupFileName}`,
+          });
+        }
+      })
+    );
+
+    await Promise.all(
+      toDeleteIfMatch.map(async (r) => {
+        try {
+          await deleteFromS3IfMatch(r.target, /** @type {string} */ (r.etag));
+        } catch (err) {
+          error({
+            msg: `[undoRenames] removing ${r.target} failed (or it was changed by someone else in the meantime)`,
+            error: errorToLogObject(err),
           });
         }
       })

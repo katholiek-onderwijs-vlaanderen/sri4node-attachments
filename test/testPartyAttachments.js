@@ -1992,6 +1992,137 @@ exports = module.exports = function (httpClient, type) {
       assert.ok(backupLine < allLogs.indexOf(marker), "the backup was logged after the delete");
     });
 
+    // conditional writes (conditionalWrites, emulated for s3mock): another writer changes the
+    // target right before a write of this module, S3 must refuse that write
+
+    /** polls until check() is true (at most 3s) */
+    async function waitUntil(check, what) {
+      for (let attempt = 0; attempt < 30; attempt++) {
+        if (await check()) return;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.fail(`timed out waiting for: ${what}`);
+    }
+
+    it("the undo after a rollback does not overwrite content written by someone else in the meantime", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-cond-undo.png`;
+      const existingKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-undo.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey: existingKey, resourceHref },
+      ]);
+      const tmpBefore = new Set(await listTmpObjects());
+      const newer = fs.readFileSync("test/images/avatar-blue.png");
+
+      let interfered = false;
+      const logs = await captureServerLogsOrThrow(async () => {
+        restoreS3 = interceptS3(async (command) => {
+          if (
+            command.constructor.name === "CopyObjectCommand" &&
+            commandKey(command) === target &&
+            command.input.IfMatch &&
+            String(command.input.CopySource).includes("-backup-") &&
+            !interfered
+          ) {
+            interfered = true;
+            await putTestBucketObject(target, newer);
+          }
+        });
+        const res = await doPutFiles(
+          httpClient,
+          type,
+          [{ remotefileName: "cond-undo.png", localFilename: "test/images/avatar-black.png", attachmentKey: existingKey, resourceHref }],
+          "dryRun=true"
+        );
+        assert.equal(res.status, 200);
+        await waitUntil(() => interfered, "the restore of the dryRun");
+        await new Promise((r) => setTimeout(r, 300)); // the refused restore is logged right after
+      });
+      restoreS3();
+      restoreS3 = undefined;
+
+      assert.deepEqual(await getTestBucketObject(target), newer, "the newer content was overwritten");
+      // the original is kept as the logged backup
+      const allLogs = logs.join("");
+      assert.ok(allLogs.includes(`${target} was changed by someone else`), "the refused restore is not logged");
+      const leftovers = (await listTmpObjects()).filter((k) => !tmpBefore.has(k));
+      assert.equal(leftovers.length, 1, `expected only the kept backup, got: ${leftovers.join(", ")}`);
+      assert.match(leftovers[0], /-backup-cond-undo\.png\.tmp$/);
+      assert.ok(allLogs.includes(leftovers[0]), "the kept backup is not logged");
+      assert.deepEqual(await getTestBucketObject(leftovers[0]), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
+    it("a promotion does not overwrite a file created by someone else in the meantime (and the undo leaves it)", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-cond-new.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+      const foreign = fs.readFileSync("test/images/avatar-blue.png");
+
+      let interfered = false;
+      restoreS3 = interceptS3(async (command) => {
+        if (
+          command.constructor.name === "CopyObjectCommand" &&
+          commandKey(command) === target &&
+          command.input.IfNoneMatch === "*" &&
+          !interfered
+        ) {
+          interfered = true;
+          await putTestBucketObject(target, foreign);
+        }
+      });
+      await expectRequestError(
+        () =>
+          doPutFiles(httpClient, type, [
+            { remotefileName: "cond-new.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+          ]),
+        500,
+        "internal.server.error"
+      );
+      restoreS3();
+      restoreS3 = undefined;
+
+      assert.ok(interfered, "the promotion was not intercepted");
+      assert.deepEqual(await getTestBucketObject(target), foreign, "the file of someone else was overwritten or removed");
+      await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("a delete does not remove content written by someone else in the meantime", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-cond-delete.png`;
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "cond-delete.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const newer = fs.readFileSync("test/images/avatar-blue.png");
+
+      let interfered = false;
+      await captureServerLogsOrThrow(async () => {
+        restoreS3 = interceptS3(async (command) => {
+          if (
+            command.constructor.name === "DeleteObjectCommand" &&
+            commandKey(command) === target &&
+            command.input.IfMatch &&
+            !interfered
+          ) {
+            interfered = true;
+            await putTestBucketObject(target, newer);
+          }
+        });
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+      });
+      restoreS3();
+      restoreS3 = undefined;
+
+      assert.ok(interfered, "the delete was not intercepted");
+      // also the undo after the rollback leaves it (it is not as the request left it)
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(await getTestBucketObject(target), newer, "the newer content was removed or overwritten");
+    });
+
     it("a dryRun delete restores the deleted file on S3", async () => {
       const resourceHref = await createParty();
       const resourceKey = resourceHref.split("/").pop();
@@ -2281,8 +2412,9 @@ exports = module.exports = function (httpClient, type) {
       restoreS3 = interceptS3(
         () => {},
         (command, response) => {
-          const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [];
-          if (command.constructor.name === "DeleteObjectsCommand" && keys.includes(target) && !failed) {
+          // a single conditional DeleteObject (see conditionalWrites), or DeleteObjects
+          const keys = command.input?.Delete?.Objects?.map((o) => o.Key) ?? [command.input?.Key];
+          if (command.constructor.name.startsWith("DeleteObject") && keys.includes(target) && !failed) {
             failed = true;
             throw new Error("injected error after the delete was executed");
           }
@@ -2439,9 +2571,12 @@ exports = module.exports = function (httpClient, type) {
         }
       );
 
+      // the attachment itself is deleted with a conditional DeleteObject (see conditionalWrites),
+      // its backup is removed with DeleteObjects after the commit
       const { logs, error, failed } = await captureServerErrorLogs(async () => {
         const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
         assert.equal(res.status, 204);
+        await new Promise((r) => setTimeout(r, 300)); // the backup is removed after the response
       });
       if (failed) throw error;
       restoreS3();
@@ -2450,7 +2585,7 @@ exports = module.exports = function (httpClient, type) {
       const leftBehindLogs = logs.filter(
         (l) =>
           l.includes("could not be deleted") &&
-          l.includes(`${resourceKey}-undeletable.png`) &&
+          l.includes("-backup-undeletable.png.tmp") &&
           l.includes("AccessDenied")
       );
       assert.equal(leftBehindLogs.length, 1, `expected one log of the left behind object, got:\n${logs.join("")}`);

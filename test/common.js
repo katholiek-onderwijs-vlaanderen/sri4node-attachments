@@ -698,6 +698,60 @@ function interceptS3(interceptor, transformResponse = (_command, response) => re
 }
 
 /**
+ * Emulates the conditional writes of AWS S3 (If-Match / If-None-Match on CopyObject and
+ * DeleteObject): s3mock ignores them on CopyObject and answers 412 on DeleteObject even when the
+ * ETag matches. The condition is checked with a HEAD right before the request (not atomic as on
+ * AWS, which does not matter in the tests) and removed from the request. Installed once, below
+ * the interceptors of interceptS3 (they see the conditions and can change the target first).
+ */
+function emulateConditionalWrites() {
+  const originalSend = S3.S3Client.prototype.send;
+  S3.S3Client.prototype.send = async function (command, ...rest) {
+    const name = command?.constructor?.name;
+    const input = command?.input;
+    if (
+      (name === "CopyObjectCommand" || name === "DeleteObjectCommand") &&
+      input &&
+      (input.IfMatch !== undefined || input.IfNoneMatch !== undefined)
+    ) {
+      const { IfMatch, IfNoneMatch } = input;
+      delete input.IfMatch;
+      delete input.IfNoneMatch;
+      let etag = null;
+      try {
+        const head = await originalSend.call(
+          this,
+          new S3.HeadObjectCommand({ Bucket: input.Bucket, Key: input.Key })
+        );
+        etag = head.ETag;
+      } catch (err) {
+        if (err?.$metadata?.httpStatusCode !== 404 && err?.name !== "NotFound") {
+          throw err;
+        }
+      }
+      if (IfMatch !== undefined && etag === null) {
+        throw Object.assign(new Error("NoSuchKey"), { name: "NoSuchKey", $fault: "client", $metadata: { httpStatusCode: 404 } });
+      }
+      if ((IfMatch !== undefined && IfMatch !== "*" && IfMatch !== etag) || (IfNoneMatch === "*" && etag !== null)) {
+        throw s3PreconditionFailedError();
+      }
+    }
+    return originalSend.call(this, command, ...rest);
+  };
+}
+
+/**
+ * Creates an error like the one the S3 client throws for a 412 answer (conditional write).
+ */
+function s3PreconditionFailedError() {
+  return Object.assign(new Error("PreconditionFailed"), {
+    name: "PreconditionFailed",
+    $fault: "client",
+    $metadata: { httpStatusCode: 412 },
+  });
+}
+
+/**
  * Creates an error like the one the S3 client throws for a 403 answer.
  * @param {string} [name]
  */
@@ -850,6 +904,8 @@ exports = module.exports = {
   putTestBucketObject,
   getTestBucketObject,
   interceptS3,
+  emulateConditionalWrites,
+  s3PreconditionFailedError,
   emulateMissingListBucketPermission,
   s3ForbiddenError,
   commandKey,
