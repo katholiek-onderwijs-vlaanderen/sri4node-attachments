@@ -1,6 +1,7 @@
 # Changelog
 
-## v2.4.0 - 23 November 2026
+## v3.0.0 - 1 December 2026
+Major version because of breaking changes (see the BREAKING and "requires" entries below): add `attachments.plugin` to `sriConfig.plugins`, customRouteForPreSignedUpload is removed, the GET (json) and DELETE routes only match UUID attachment keys, and newer versions of sri4node, sri4node-security-api and the AWS SDK are required. Conditional S3 writes (`conditionalWrites`, default true) need AWS S3.
 - updated libraries and adapted code accordingly
 - cleanup of temp S3 files in case of errors (also when one of several copies fails)
 - a failing rename of uploaded/copied files is undone: already renamed new files are removed and overwritten files are restored (also when S3 reported an error for a copy that was executed anyway)
