@@ -13,6 +13,7 @@
 - writes to attachment files (promotion, delete and the undo after a rollback) are conditional S3 requests (`If-Match` / `If-None-Match`), so they never overwrite or remove content changed by someone else in the meantime, also not when S3 executes them late: new option `conditionalWrites` (default true, needs AWS S3 and s3:GetObject); a request whose condition is not sent by the installed SDK fails instead of writing unconditionally
 - removed unused @aws-sdk/s3-presigned-post dependency
 - removed obsolete and unused customRouteForPreSignedUpload function
+- BREAKING: customRouteForGet and customRouteForDelete (`/:key/attachments/:attachmentKey`) only match UUID attachment keys (lowercase hex), other keys get a 404
 - fixed ambiguous customRouteForDownload url pattern, side effect is that uuid-like names (36 hex/dash characters, any case, since Express routing is case-insensitive) are no longer downloadable by name
 - a lot of new test cases
 

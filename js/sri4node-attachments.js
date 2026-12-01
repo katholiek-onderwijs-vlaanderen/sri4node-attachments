@@ -161,7 +161,7 @@ const FINALIZATION_WATCHDOG_MS = 1000;
  * } } TPendingS3Change
  *  conditional: the undo is a conditional S3 write (S3 itself refuses it when the file was
  *  changed by someone else), so it is safe without the fence as well
- * @typedef { { fenceDb: any } } TFinalizationState
+ * @typedef { { fenceDb: any, routeIds: string[] } } TFinalizationState
  * @typedef { {
  *   fenceConnection: any,
  *   fenceKeys: Map<string, Promise<unknown>>,
@@ -256,6 +256,10 @@ async function lockKeysInProcess(tx, keys) {
  */
 function getPendingTx(state, tx) {
   const rootCtx = getRootTxContext(tx);
+  if (!rootCtx) {
+    // the outcome of the transaction can not be followed (see lockS3Objects)
+    return Promise.reject(new Error("[sri4node-attachments] the transaction has no pg-promise context"));
+  }
   let pendingPromise = pendingS3ChangesByTx.get(rootCtx);
   if (!pendingPromise) {
     pendingPromise = (async () => {
@@ -478,7 +482,7 @@ const attachmentsPlugin = {
       allowExitOnIdle: true,
     });
     /** @type {TFinalizationState} */
-    const state = { fenceDb };
+    const state = { fenceDb, routeIds: [] };
     finalizationStateByConfig.set(sriConfig, state);
 
     (sriConfig.resources || []).forEach((resource) =>
@@ -494,6 +498,7 @@ const attachmentsPlugin = {
           );
         }
         finalizationStateByRouteId.set(routeId, state);
+        state.routeIds.push(routeId);
       })
     );
 
@@ -512,6 +517,13 @@ const attachmentsPlugin = {
   async close(sriConfig) {
     const state = finalizationStateByConfig.get(sriConfig);
     if (state) {
+      // the routes can be used again in a new configuration (e.g. configure again in tests)
+      state.routeIds.forEach((routeId) => {
+        if (finalizationStateByRouteId.get(routeId) === state) {
+          finalizationStateByRouteId.delete(routeId);
+        }
+      });
+      finalizationStateByConfig.delete(sriConfig);
       await state.fenceDb.$pool.end();
     }
   },
@@ -1410,12 +1422,21 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           );
           throw deleteFailed(err);
         }
-        backupFileName = undefined; // nothing to delete
+        // gone in the meantime: nothing to delete (a delete could remove a file someone else
+        // created right after)
+        backupFileName = undefined;
+        etag = null;
       }
       if (backupFileName) {
         // registered before the delete as uncertain: a delete that reports an error (e.g. a
         // timeout) may still be executed by S3 later
-        change = { target: remoteFilename, backupFileName, expectedEtag: null, uncertain: true };
+        change = {
+          target: remoteFilename,
+          backupFileName,
+          originalEtag: etag ?? undefined,
+          expectedEtag: null,
+          uncertain: true,
+        };
         pendingTx.changes.push(pendingS3Change(change));
       }
     }
@@ -2097,7 +2118,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    */
   async function lockS3Objects(routeId, tx, s3filenames) {
     const keys = s3filenames.map((f) => getLockKey(f));
-    const state = finalizationStateByRouteId.get(routeId);
+    if (!keys.length) {
+      // nothing on S3 to change (e.g. only file-less attachments): no fence connection needed
+      return { pendingTx: undefined, unlock: () => {} };
+    }
+    let state = finalizationStateByRouteId.get(routeId);
+    if (state && !getRootTxContext(tx)) {
+      // not a pg-promise transaction (e.g. a custom call of the handler): the outcome can not be
+      // followed, so the S3 changes are finalized right away (as without the plugin)
+      error({
+        msg: "[sri4node-attachments] the handler was called without a pg-promise transaction: S3 changes are not undone when it is rolled back",
+      });
+      state = undefined;
+    }
     if (!state && !warnedNoFinalization) {
       warnedNoFinalization = true;
       error({
@@ -2210,9 +2243,12 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * @typedef { {
    *   target: string,
    *   backupFileName?: string,
+   *   originalEtag?: string,
    *   expectedEtag: string | null,
    *   uncertain?: boolean,
    * } } TS3Change
+   *  originalEtag: the ETag of the target before the change (the backup is a copy, its ETag
+   *  differs for a multipart object)
    *  expectedEtag: the ETag of the target after the change (null: the target was deleted)
    *  uncertain: the change reported an error, so S3 may still execute it later
    */
@@ -2261,17 +2297,19 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
    * logged, so the previous version can be restored by hand.
    * @param {TS3Change} change
    */
-  async function undoS3Change({ target, backupFileName, expectedEtag, uncertain }) {
+  async function undoS3Change({ target, backupFileName, originalEtag, expectedEtag, uncertain }) {
     const kept = backupFileName
       ? `, the previous version is kept as ${backupFileName}`
       : "";
     const current = await getEtagOrNull(target);
     if (current === undefined || current !== expectedEtag) {
       // the change did not happen (e.g. a failed delete): the target holds the previous version
+      // compared with the ETag before the change when known: the one of the backup (a copy)
+      // differs for a multipart object
       const unchanged =
         backupFileName &&
         current &&
-        current === (await getEtagOrNull(backupFileName));
+        current === (originalEtag ?? (await getEtagOrNull(backupFileName)));
       if (unchanged && !uncertain) {
         await deleteFromS3Logged(
           [backupFileName],
@@ -2299,6 +2337,13 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
         await deleteFromS3IfMatch(target, /** @type {string} */ (expectedEtag));
       }
     } catch (err) {
+      if (backupFileName && isS3NotFoundError(err) && (await getEtagOrNull(backupFileName)) === null) {
+        // the source of the restore is gone (e.g. removed by a cleanup job)
+        error({
+          msg: `[finalize] the database transaction was rolled back, but ${target} can not be restored: its backup ${backupFileName} is missing`,
+        });
+        return;
+      }
       if (isS3ConditionFailedError(err) || isS3NotFoundError(err)) {
         error({
           msg: `[finalize] the database transaction was rolled back, but ${target} was changed by someone else in the meantime: it is left as is${kept}`,
@@ -2496,7 +2541,14 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           renames
             .filter((r) => !r.etag)
             .map(async (r) => {
-              r.etag = (await headFromS3(r.target)).ETag;
+              // also when the HEAD is forbidden (see getEtagOrNull)
+              const etag = await getEtagOrNull(r.target);
+              if (!etag) {
+                throw new Error(
+                  `[renameAttachmentsToRealNames] the ETag of ${r.target} after the promotion is unknown: it could not be undone`
+                );
+              }
+              r.etag = etag;
             })
         );
       }
@@ -2514,6 +2566,7 @@ async function sri4nodeAttachmentUtilsFactory(pluginConfig, sri4node) {
           pendingS3Change({
             target: r.target,
             backupFileName: r.backupFileName,
+            originalEtag: r.originalEtag,
             expectedEtag: /** @type {string} */ (r.etag),
           })
         )

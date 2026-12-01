@@ -652,6 +652,12 @@ async function withTestBucketClient(fn) {
  * @param {string} key
  * @param {Buffer} body
  */
+async function deleteTestBucketObject(key) {
+  await withTestBucketClient((s3) =>
+    s3.send(new S3.DeleteObjectCommand({ Bucket: "tests3bucket", Key: key }))
+  );
+}
+
 async function putTestBucketObject(key, body) {
   await withTestBucketClient((s3) =>
     s3.send(new S3.PutObjectCommand({ Bucket: "tests3bucket", Key: key, Body: body }))
@@ -905,6 +911,7 @@ exports = module.exports = {
   getStreamAsBuffer,
   listTmpObjects,
   putTestBucketObject,
+  deleteTestBucketObject,
   getTestBucketObject,
   interceptS3,
   emulateConditionalWrites,

@@ -242,6 +242,15 @@ describe("finalization of S3 changes after the database transaction", () => {
     assert.deepEqual(log, ["rollback a start", "rollback a end"]);
   });
 
+  it("refuses a transaction without pg-promise context, without taking a fence connection", async () => {
+    const getPendingTx = sri4nodeAttachments.__get__("getPendingTx");
+    let connected = false;
+    const state = { fenceDb: { connect: async () => { connected = true; } }, routeIds: [] };
+    await assert.rejects(getPendingTx(state, {}), /no pg-promise context/);
+    await assert.rejects(getPendingTx(state, undefined), /no pg-promise context/);
+    assert.equal(connected, false);
+  });
+
   it("lets every caller of the same transaction wait until the fence lock is acquired", async () => {
     const lockFence = sri4nodeAttachments.__get__("lockFence");
     let release;
@@ -271,7 +280,7 @@ describe("finalization of S3 changes after the database transaction", () => {
       return {
         $cn: { host: name, max: 3 },
         $pool: { options: { max: 3 } },
-        $config: { pgp: (cn) => ({ name: `fence of ${cn.host}`, cn }) },
+        $config: { pgp: (cn) => ({ name: `fence of ${cn.host}`, cn, $pool: { end: async () => {} } }) },
       };
     }
 
@@ -283,6 +292,16 @@ describe("finalization of S3 changes after the database transaction", () => {
       assert.equal(finalizationStateByRouteId.get("route-1").fenceDb.name, "fence of db1");
       assert.equal(finalizationStateByRouteId.get("route-2").fenceDb.name, "fence of db2");
       assert.equal(finalizationStateByRouteId.get("route-1").fenceDb.cn.application_name, "sri4node-attachments-fence");
+    });
+
+    it("binds the routes again after close (configure, close, configure in the same process)", async () => {
+      const route = { sri4nodeAttachmentsRouteId: "route-reconfigured" };
+      const config1 = { resources: [{ customRoutes: [route] }] };
+      attachmentsPlugin.install(config1, fakeDb("db1"));
+      await attachmentsPlugin.close(config1);
+      assert.ok(!finalizationStateByRouteId.has("route-reconfigured"));
+      attachmentsPlugin.install({ resources: [{ customRoutes: [route] }] }, fakeDb("db2"));
+      assert.equal(finalizationStateByRouteId.get("route-reconfigured").fenceDb.name, "fence of db2");
     });
 
     it("refuses a route object that is used in two configurations", () => {

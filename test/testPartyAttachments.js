@@ -4,7 +4,7 @@ const { randomUUID: uuidv4 } = require("crypto");
 const { debug } = require("../js/common.js");
 const fs = require("fs");
 
-const { s3PreconditionFailedError, doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
+const { s3PreconditionFailedError, deleteTestBucketObject, doPutFiles, uploadFilesAndCheck, copyFilesAndCheck, doGetStream, checkStreamEqual, deleteAttachmentAndVerify, createUploadBody, expectRequestError, listTmpObjects, interceptS3, emulateMissingListBucketPermission, s3ForbiddenError, commandKey, listObjectsWithPrefix, putTestBucketObject, getTestBucketObject, sendPartialMultipartAndAbort, captureServerErrorLogs, captureServerLogsOrThrow, assertErrorInServerLogs, getStreamAsBuffer } = require("./common.js");
 const http = require("http");
 const FormData = require("form-data");
 const { Readable } = require("stream");
@@ -2282,6 +2282,128 @@ exports = module.exports = function (httpClient, type) {
       assert.equal(res.status, 204);
       assert.deepEqual(await listObjectsWithPrefix(target), [], "the file was not deleted");
       await assertNoNewTmpFiles(tmpBefore);
+    });
+
+    it("a promotion without ETag in its result gets it also when the HEAD is forbidden", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const target = `${resourceKey}-no-etag.png`;
+      restoreS3 = interceptS3(
+        async (command) => {
+          if (command.constructor.name === "HeadObjectCommand" && commandKey(command) === target) {
+            throw s3ForbiddenError();
+          }
+        },
+        (command, response) =>
+          command.constructor.name === "CopyObjectCommand" && commandKey(command) === target
+            ? { ...response, CopyObjectResult: { ...response.CopyObjectResult, ETag: undefined } }
+            : response
+      );
+      const res = await doPutFiles(httpClient, type, [
+        { remotefileName: "no-etag.png", localFilename: "test/images/avatar-black.png", attachmentKey: uuidv4(), resourceHref },
+      ]);
+      restoreS3();
+      restoreS3 = undefined;
+      assert.equal(res.status, 200);
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/avatar-black.png"));
+    });
+
+    it("a delete of a file that disappears before its backup is made succeeds without a delete", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "vanishing.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-vanishing.png`;
+      let removed = false;
+      restoreS3 = interceptS3(async (command) => {
+        if (
+          command.constructor.name === "CopyObjectCommand" &&
+          String(command.input.CopySource).endsWith(`/${target}`) &&
+          !removed
+        ) {
+          // removed by something else (e.g. a lifecycle rule) right before the backup
+          removed = true;
+          await deleteTestBucketObject(target);
+        }
+      });
+      const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.ok(removed, "the backup was not intercepted");
+      assert.equal(res.status, 204);
+    });
+
+    it("a rollback after a refused delete of a multipart file removes the backup", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "multipart.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-multipart.png`;
+      const tmpBefore = new Set(await listTmpObjects());
+      // the file has a multipart ETag (its backup, a copy, gets another one), and the conditional
+      // delete is refused: the file is unchanged, so the backup must be removed after the rollback
+      const multipartEtag = '"0123456789abcdef0123456789abcdef-2"';
+      restoreS3 = interceptS3(
+        async (command) => {
+          if (command.constructor.name === "DeleteObjectCommand" && commandKey(command) === target) {
+            throw s3PreconditionFailedError();
+          }
+        },
+        (command, response) =>
+          command.constructor.name === "HeadObjectCommand" && commandKey(command) === target
+            ? { ...response, ETag: multipartEtag }
+            : response
+      );
+      await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}` });
+        assert.equal(res.status, 500);
+        await assertNoNewTmpFiles(tmpBefore);
+      });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.deepEqual(await getTestBucketObject(target), fs.readFileSync("test/images/orange-boy-icon.png"));
+    });
+
+    it("a restore whose backup is missing logs that, not a concurrent change", async () => {
+      const resourceHref = await createParty();
+      const resourceKey = resourceHref.split("/").pop();
+      const attachmentKey = uuidv4();
+      await uploadFilesAndCheck(httpClient, [
+        { remotefileName: "lost-backup.png", localFilename: "test/images/orange-boy-icon.png", attachmentKey, resourceHref },
+      ]);
+      const target = `${resourceKey}-lost-backup.png`;
+      // the backup is removed (e.g. by a cleanup job) right after it was made
+      let lostBackup;
+      restoreS3 = interceptS3(
+        () => {},
+        async (command, response) => {
+          if (
+            command.constructor.name === "CopyObjectCommand" &&
+            String(command.input.CopySource).endsWith(`/${target}`) &&
+            String(commandKey(command)).includes("-backup-") &&
+            !lostBackup
+          ) {
+            lostBackup = commandKey(command);
+            await deleteTestBucketObject(lostBackup);
+          }
+          return response;
+        }
+      );
+      const logs = await captureServerLogsOrThrow(async () => {
+        const res = await httpClient.delete({ path: `${resourceHref}/attachments/${attachmentKey}?dryRun=true` });
+        assert.equal(res.status, 204);
+        await new Promise((r) => setTimeout(r, 500)); // the rollback is undone after the response
+      });
+      restoreS3();
+      restoreS3 = undefined;
+      assert.ok(lostBackup, "the backup was not intercepted");
+      const allLogs = logs.join("");
+      assert.ok(allLogs.includes(`its backup ${lostBackup} is missing`), `the missing backup is not logged:\n${allLogs.slice(-2000)}`);
+      assert.ok(!allLogs.includes(`${target} was changed by someone else`), "a concurrent change is blamed");
     });
 
     for (const existing of [false, true]) {
