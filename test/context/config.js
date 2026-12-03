@@ -18,6 +18,9 @@ module.exports = async function (handleMultipleUploadsTogether = false, uploadIn
       s3region: "eu-west-1",
       handleMultipleUploadsTogether,
       uploadInSequence,
+      // shorter than the default (60s), so the timeout can be tested (fence waits in the other
+      // tests stay well below it)
+      fenceLockTimeoutMs: 5000,
     },
     sri4node
   );
@@ -40,7 +43,10 @@ module.exports = async function (handleMultipleUploadsTogether = false, uploadIn
         // "db",
         // "sql",
       ],
+      json: false,
     },
+    // finalizes the S3 changes after the database transaction has ended
+    plugins: [attachmentUtilsForS3.plugin],
     resources: [
       partiesFactory(sri4node, attachmentUtilsForS3, "/partiesS3", customStoreAttachment, customCheckDownload),
       // Is storing files locally still supported?
